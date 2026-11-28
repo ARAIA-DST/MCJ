@@ -479,6 +479,12 @@ tbody tr:hover td { background: var(--hover); }
 .beat-outlet-info { min-width: 0; overflow-wrap: anywhere; }
 .beat-outlet-name { font-weight: 600; }
 .beat-outlet-sub { color: var(--muted); font-size: 13px; }
+.beat-pagination[hidden] { display: none; }
+.beat-selection { margin-top: var(--s3); }
+.beat-selection summary { cursor: pointer; font-weight: 600; }
+.beat-selection-list { padding: 0; margin: var(--s2) 0 0; list-style: none; }
+.beat-selection-list li { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); padding: var(--s1) 0; }
+.beat-selection-list li span { min-width: 0; overflow-wrap: anywhere; }
 
 .fm-progress-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin-bottom: var(--s3); }
 .fm-progress-heading p { margin: 0; color: var(--muted); font-size: 13px; }

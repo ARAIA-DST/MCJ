@@ -7,6 +7,8 @@
   const DB_VERSION = 1;
   const MIN_PASSWORD_LENGTH = 8;
   const OUTLET_PAGE_SIZE = 100;
+  const BEAT_PAGE_SIZE = 50;
+  const BEAT_ASSIGNMENT_LIMIT = 20;
   const QUEUE_MAX_ITEMS = 150;
   const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
   const QUEUEABLE = new Set(['checkin','checkout','saveVisit','uploadEvidence','saveQualification','savePosm','saveEducation','saveSurvey','saveSpgSurvey','saveCompetitor','saveSpgActivation','saveInteraction','saveIssue']);
@@ -23,6 +25,7 @@
     reports: null,
     users: [],
     beatPlan: [],
+    beatPicker: emptyBeatPicker(),
     fmRoute: null,
     issues: [],
     attendance: null,
@@ -727,7 +730,7 @@
     updateNetworkBadge();
     setupSignatureCanvas();
     setupVisitConditionals();
-    setupBeatPlanner();
+    renderBeatPicker(true);
     initDashboardMap();
     if (changed) window.scrollTo(0, 0);
     if (changed || headingFocused) $('.wrap h1')?.focus({ preventScroll: true });
@@ -856,53 +859,6 @@
     bind();
   }
 
-  function setupBeatPlanner() {
-    const root = document.querySelector('form[data-form="beatPlan"]');
-    if (!root || root.dataset.beatBound === '1') return;
-    root.dataset.beatBound = '1';
-    const search = document.getElementById('beat-outlet-search');
-    const citySel = document.getElementById('beat-city-filter');
-    const badge = document.getElementById('beat-counter-tag');
-    const rows = Array.from(root.querySelectorAll('.beat-outlet-row'));
-
-    const updateCount = () => {
-      const checked = root.querySelectorAll('input[name="beat_outlet_ids"]:checked');
-      if (badge) {
-        badge.textContent = checked.length + ' / 20 Outlet Terpilih';
-        badge.className = 'tag ' + (checked.length > 20 ? 'red' : checked.length > 0 ? 'green' : 'yellow') + ' beat-counter-tag';
-      }
-    };
-
-    const filterRows = () => {
-      const q = search ? search.value.trim().toLowerCase() : '';
-      const city = citySel ? citySel.value : '';
-      rows.forEach((r) => {
-        const matchesSearch = !q || r.dataset.search.includes(q);
-        const matchesCity = !city || r.dataset.city.includes(city);
-        r.style.display = (matchesSearch && matchesCity) ? 'flex' : 'none';
-      });
-    };
-
-    if (search) search.addEventListener('input', filterRows);
-    if (citySel) citySel.addEventListener('change', filterRows);
-
-    root.addEventListener('change', (e) => {
-      if (e.target && e.target.name === 'beat_outlet_ids') {
-        const parentRow = e.target.closest('.beat-outlet-row');
-        if (parentRow) parentRow.classList.toggle('is-selected', e.target.checked);
-        const checked = root.querySelectorAll('input[name="beat_outlet_ids"]:checked');
-        if (checked.length > 20) {
-          e.target.checked = false;
-          if (parentRow) parentRow.classList.remove('is-selected');
-          toast('Maksimal penugasan sekaligus adalah 20 outlet.', 'bad');
-        }
-        updateCount();
-      }
-    });
-
-    updateCount();
-  }
-
   let currentLeafletMap = null;
   let currentMapFilter = 'all';
   let mapDirectory = { items: null, status: 'idle', pending: null };
@@ -951,6 +907,7 @@
         if (!current()) return;
         directory.items = data.items;
         directory.status = 'ready';
+        if (data.includesCatalog === true) acceptOutletCatalog(data.items, true);
         await metaPut(cacheKey, data.items).catch(() => {});
       } catch (error) {
         directory.items = directory.items || await metaGet(cacheKey).catch(() => null);
@@ -1393,13 +1350,13 @@
   function outletsPage() {
     const controls = '<div class="card outlet-controls"><form id="outlet-search-form" class="search-row" role="search"><input id="outlet-search" value="' + esc(state.outletQuery) + '" type="search" autocomplete="off" placeholder="Cari nama, area, atau alamat" aria-label="Cari outlet" aria-controls="outlet-results"></form><div class="filter-row" role="group" aria-label="Filter outlet">' + [['all','Semua'],['qualified','Qualified'],['prospect','Prospect'],['P1','Prioritas P1']].map(([id,label]) => filterButton('outlet-filter', id, label, state.outletFilter === id)).join('') + '</div><div class="form-note">Daftar prospect tetap berstatus belum terverifikasi sampai ada hasil field survey.</div></div>';
     return pageHead('Outlet & prospect', 'Daftar outlet sasaran dan status kualifikasi.') + controls +
-      '<section class="card" id="outlet-results" aria-labelledby="outlet-results-title" aria-busy="' + Boolean(!state.outletBrowse || state.outletBrowse.loading) + '">' + outletResultsHtml() + '</section>';
+      '<section class="card" id="outlet-results" aria-labelledby="outlet-results-title" aria-busy="' + !state.outletBrowse + '">' + outletResultsHtml() + '</section>';
   }
   function outletResultsHtml() {
     const result = state.outletBrowse;
     let summary = 'Memuat daftar outlet…';
     let content = '';
-    if (result && !result.loading) {
+    if (result) {
       if (result.error) {
         summary = 'Daftar outlet gagal dimuat';
         content = '<p class="notice error" role="alert">' + esc(result.error) + '</p><button type="button" class="btn btn-plain" data-act="outlet-page" data-offset="' + result.offset + '">Coba lagi</button>';
@@ -1417,11 +1374,18 @@
     const addButton = ['ADMIN','PM','TL'].includes(state.user.role) ? '<button type="button" class="btn btn-small btn-primary" data-act="nav" data-page="createOutlet">Tambah outlet</button>' : '';
     return '<div class="card-head"><div><h2 id="outlet-results-title" tabindex="-1">Daftar outlet</h2><p class="muted small" role="status">' + summary + '</p></div>' + addButton + '</div>' + content;
   }
+  const renderedOutletResults = new WeakMap();
   function renderOutletResults() {
     const region = $('#outlet-results');
     if (!region) return;
+    const previous = renderedOutletResults.get(region);
+    const result = state.outletBrowse;
+    if (previous?.items && result?.items && previous.total === result.total && previous.offset === result.offset &&
+        previous.nextOffset === result.nextOffset && previous.note === result.note &&
+        previous.items.length === result.items.length && previous.items.every((item, index) => item === result.items[index])) return;
     region.innerHTML = outletResultsHtml();
-    region.setAttribute('aria-busy', String(Boolean(state.outletBrowse?.loading)));
+    region.setAttribute('aria-busy', String(!result));
+    renderedOutletResults.set(region, result);
   }
   function outletItem(o) {
     const qual = o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED';
@@ -1683,7 +1647,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.11</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.12</p>';
   }
 
   function usersPage() {
@@ -1706,68 +1670,134 @@
     return pageHead('Tambah outlet','Data baru dicatat sebagai outlet aktif; prospect hasil riset tetap dikelola di Prospects.') + '<form data-form="createOutlet" class="card"><div class="field-grid">' + content + '</div><div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="outlets">Batal</button><button type="submit" class="btn btn-primary">Simpan outlet</button></div></form>';
   }
 
+  function emptyBeatPicker() {
+    return { query: '', city: '', offset: 0, selected: new Set() };
+  }
+
+  function beatOutletPage() {
+    const picker = state.beatPicker;
+    const matches = outletMatches(activeOutletIndex(), picker.query, 'all', picker.city);
+    return outletPageFromMatches(matches, picker.offset, BEAT_PAGE_SIZE);
+  }
+
+  function beatOutletRow(outlet) {
+    const id = String(outlet.outlet_id);
+    const selected = state.beatPicker.selected.has(id);
+    const segment = outlet.segment_final || outlet.segment_indicative || 'Belum diklasifikasi';
+    const address = [outlet.city || 'Kota belum diisi', outlet.area].filter(Boolean).join(' · ');
+    return '<label class="beat-outlet-row' + (selected ? ' is-selected' : '') + '">' +
+      '<input type="checkbox" name="beat_outlet_ids" value="' + esc(id) + '" class="beat-outlet-checkbox"' + (selected ? ' checked' : '') + '>' +
+      '<div class="beat-outlet-info"><div class="beat-outlet-name">' + esc(outlet.outlet_name || id) + '</div>' +
+      '<div class="beat-outlet-sub">' + esc(address) + ' · <span class="tag gray tiny">' + esc(segment) + '</span> ' +
+      (outlet.priority ? '<span class="tag yellow tiny">' + esc(outlet.priority) + '</span>' : '') + '</div></div></label>';
+  }
+
+  function renderBeatSelection() {
+    const root = $('form[data-form="beatPlan"]');
+    if (!root) return;
+    const selected = state.beatPicker.selected;
+    const badge = $('#beat-counter-tag', root);
+    badge.textContent = selected.size + ' / ' + BEAT_ASSIGNMENT_LIMIT + ' Outlet Terpilih';
+    badge.classList.toggle('green', selected.size > 0);
+    badge.classList.toggle('yellow', selected.size === 0);
+    const details = $('.beat-selection', root);
+    details.hidden = !selected.size;
+    $('.beat-selection-list', details).innerHTML = [...selected].map((id) => {
+      const name = outletName(id) || id;
+      return '<li><span>' + esc(name) + '</span><button type="button" class="btn btn-small btn-plain" data-act="beat-remove-outlet" data-id="' +
+        esc(id) + '" aria-label="Hapus ' + esc(name) + '">Hapus</button></li>';
+    }).join('');
+    $$('input[name="beat_outlet_ids"]', root).forEach((box) => {
+      box.checked = selected.has(box.value);
+      box.closest('.beat-outlet-row').classList.toggle('is-selected', box.checked);
+    });
+  }
+
+  function renderBeatPicker(updateCities = false) {
+    const root = $('form[data-form="beatPlan"]');
+    if (!root) return;
+    const picker = state.beatPicker;
+    if (updateCities) {
+      const index = activeOutletIndex();
+      const city = $('#beat-city-filter', root);
+      if (picker.city && !index.cities.some(([id]) => id === picker.city)) picker.city = '';
+      city.innerHTML = '<option value="">Semua kota (' + fmtNum(index.entries.length) + ' outlet)</option>' +
+        index.cities.map(([id, name]) => '<option value="' + esc(id) + '">' + esc(name) + '</option>').join('');
+      city.value = picker.city;
+    }
+    const page = beatOutletPage();
+    picker.offset = page.offset;
+    const results = $('#beat-results-summary', root);
+    results.textContent = page.total ? fmtNum(page.offset + 1) + '–' + fmtNum(page.offset + page.items.length) +
+      ' dari ' + fmtNum(page.total) + ' outlet' : 'Tidak ada outlet yang cocok';
+    const note = $('#beat-catalog-note', root);
+    note.textContent = catalogNote();
+    note.hidden = !note.textContent;
+    const list = $('#beat-outlets-scroll', root);
+    list.innerHTML = page.items.length ? page.items.map(beatOutletRow).join('') :
+      '<div class="empty-state">Ubah kata kunci atau pilih kota lain.</div>';
+    list.scrollTop = 0;
+    const pages = $('.beat-pagination', root);
+    pages.hidden = page.offset === 0 && page.nextOffset === null;
+    const prev = $('[data-beat-step="-1"]', pages);
+    const next = $('[data-beat-step="1"]', pages);
+    prev.disabled = page.offset === 0;
+    next.disabled = page.nextOffset === null;
+    $('[data-act="beat-select-20"]', root).disabled = !page.items.length;
+    renderBeatSelection();
+  }
+
+  function beatPlanRows() {
+    const rows = state.beatPlan.map((b) => [
+      esc(fmtDate(b.date)) + '<div class="tiny muted">' + esc(b.week || '') + '</div>',
+      esc(userName(b.user_id) || b.user_id), esc(outletName(b.outlet_id) || b.outlet_id), esc(b.status || 'PLANNED')
+    ]);
+    return rows.length ? tableMarkup(['Tanggal', 'Petugas', 'Outlet', 'Status'], rows, 'Daftar rencana kunjungan') :
+      '<div class="empty-state">Belum ada rencana kunjungan.</div>';
+  }
+
+  function renderBeatPlanRows() {
+    const list = $('#beat-plan-rows');
+    if (list) list.innerHTML = beatPlanRows();
+  }
+
   function beatPlanPage() {
     if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
     const canEdit = ['ADMIN','TL'].includes(state.user.role);
     const userOptions = state.users.filter((u) => u.active && u.role === 'FM').map((u) => ({value:u.user_id,label:u.full_name + ' · FM'}));
-    const outlets = state.outletList || [];
-
+    const picker = state.beatPicker;
     const baseFields = field('beat_date','Tanggal Rute','date',{required:true,value:localDate()}) +
       field('beat_week','Minggu Program','text',{placeholder:'Contoh: Week 03'}) +
       field('beat_user','Petugas FM','select',{required:true,blank:'Pilih Petugas FM',options:userOptions}) +
       field('beat_notes','Catatan Rute / Cluster','textarea',{full:true,placeholder:'Cluster / arahan / jadwal rute'});
-
-    const outletChecklistHtml = outlets.map((o) => {
-      const segment = o.segment_final || o.segment_indicative || 'Belum diklasifikasi';
-      const city = o.city || 'Kota belum diisi';
-      const area = o.area ? ' · ' + o.area : '';
-      return '<label class="beat-outlet-row" data-outlet-id="' + esc(o.outlet_id) + '" data-search="' + esc((o.outlet_name + ' ' + city + ' ' + (o.area || '')).toLowerCase()) + '" data-city="' + esc(city.toLowerCase()) + '">' +
-        '<input type="checkbox" name="beat_outlet_ids" value="' + esc(o.outlet_id) + '" class="beat-outlet-checkbox">' +
-        '<div class="beat-outlet-info">' +
-          '<div class="beat-outlet-name">' + esc(o.outlet_name) + '</div>' +
-          '<div class="beat-outlet-sub">' + esc(city) + esc(area) + ' · <span class="tag gray tiny">' + esc(segment) + '</span> ' + (o.priority ? '<span class="tag yellow tiny">' + esc(o.priority) + '</span>' : '') + '</div>' +
-        '</div>' +
-      '</label>';
-    }).join('');
-
-    const cities = Array.from(new Set(outlets.map((o) => o.city).filter(Boolean))).sort();
-    const cityFilterOptions = '<option value="">Semua Wilayah / Kota (' + outlets.length + ' Outlet)</option>' +
-      cities.map((c) => '<option value="' + esc(c.toLowerCase()) + '">' + esc(c) + '</option>').join('');
-
     const batchSelectorHtml = '<div class="beat-outlet-selector field-full">' +
-      '<div class="beat-selector-toolbar">' +
-        '<div>' +
-          '<strong>Pilih outlet untuk rute</strong>' +
-          '<div class="form-note">Centang hingga 20 outlet yang akan ditugaskan ke FM pada tanggal ini.</div>' +
-        '</div>' +
-        '<div><span id="beat-counter-tag" class="tag yellow beat-counter-tag">0 / 20 Outlet Terpilih</span></div>' +
-      '</div>' +
+      '<div class="beat-selector-toolbar"><div><strong>Pilih outlet untuk rute</strong>' +
+      '<div class="form-note">Centang hingga 20 outlet yang akan ditugaskan ke FM pada tanggal ini.</div></div>' +
+      '<span id="beat-counter-tag" class="tag yellow beat-counter-tag" role="status"></span></div>' +
       '<div class="beat-selector-controls">' +
-        '<input type="search" id="beat-outlet-search" placeholder="Cari nama toko atau area" aria-label="Cari outlet untuk rute">' +
-        '<select id="beat-city-filter" aria-label="Filter kota">' + cityFilterOptions + '</select>' +
-        '<button type="button" class="btn btn-small btn-primary" data-act="beat-select-20">Pilih 20 teratas</button>' +
-        '<button type="button" class="btn btn-small btn-plain" data-act="beat-clear-selection">Kosongkan</button>' +
-      '</div>' +
-      '<div class="beat-outlets-scroll" id="beat-outlets-scroll">' +
-        (outletChecklistHtml || '<div class="empty-state">Belum ada outlet terdaftar.</div>') +
-      '</div>' +
-    '</div>';
+      '<input type="search" id="beat-outlet-search" value="' + esc(picker.query) + '" placeholder="Cari nama toko atau area" aria-label="Cari outlet untuk rute" aria-controls="beat-outlets-scroll">' +
+      '<select id="beat-city-filter" aria-label="Filter kota"></select>' +
+      '<button type="button" class="btn btn-small btn-primary" data-act="beat-select-20">Tambah hasil teratas</button>' +
+      '<button type="button" class="btn btn-small btn-plain" data-act="beat-clear-selection">Kosongkan pilihan</button></div>' +
+      '<p id="beat-catalog-note" class="notice warning small" hidden></p>' +
+      '<p id="beat-results-summary" class="small muted" role="status"></p>' +
+      '<nav class="beat-pagination outlet-pagination" aria-label="Halaman pilihan outlet" hidden>' +
+      '<button type="button" class="btn btn-plain btn-small" data-act="beat-page" data-beat-step="-1">Sebelumnya</button>' +
+      '<button type="button" class="btn btn-plain btn-small" data-act="beat-page" data-beat-step="1">Berikutnya</button></nav>' +
+      '<div class="beat-outlets-scroll" id="beat-outlets-scroll"></div>' +
+      '<details class="beat-selection" hidden><summary>Lihat outlet yang dipilih</summary><ul class="beat-selection-list"></ul></details></div>';
 
     const form = canEdit
-      ? '<div class="card"><div class="card-head"><div><h2>Buat penugasan rute</h2><p class="muted small">Tentukan petugas FM, tanggal kerja, lalu centang hingga 20 outlet sekaligus.</p></div></div><form data-form="beatPlan"><div class="field-grid">' + baseFields + '</div>' + batchSelectorHtml + '<div class="form-actions"><button type="submit" class="btn btn-primary">Simpan rencana kunjungan</button></div></form></div>'
+      ? '<div class="card"><h2>Buat penugasan rute</h2><form data-form="beatPlan"><div class="field-grid">' + baseFields + '</div>' + batchSelectorHtml +
+        '<div class="form-actions"><button type="submit" class="btn btn-primary">Simpan rencana kunjungan</button></div></form></div>'
       : '<div class="card"><div class="notice">Akun PM dapat melihat jadwal, sedangkan pembuatan dan perubahan penugasan rute dilakukan oleh TL/Admin.</div></div>';
 
-    const rows = state.beatPlan.map((b) => [
-      esc(fmtDate(b.date)) + '<div class="tiny muted">' + esc(b.week || '') + '</div>',
-      esc(userName(b.user_id) || b.user_id),
-      esc(outletName(b.outlet_id) || b.outlet_id),
-      esc(b.status || 'PLANNED')
-    ]);
-    const list = rows.length ? tableMarkup(['Tanggal', 'Petugas', 'Outlet', 'Status'], rows, 'Daftar rencana kunjungan') :
-      '<div class="empty-state">Belum ada rencana kunjungan.</div>';
-    return pageHead('Rencana kunjungan','TL/Admin menetapkan rencana kunjungan hingga 20 outlet sekaligus per FM.') + form + '<div class="card"><div class="card-head"><div><h2>Daftar rencana</h2><p class="muted small">Jadwal kunjungan yang sudah dibuat.</p></div><button class="btn btn-small btn-plain" data-act="refresh-beats">Muat ulang</button></div>' + list + '</div>';
+    return pageHead('Rencana kunjungan','TL/Admin menetapkan rencana kunjungan hingga 20 outlet sekaligus per FM.') + form +
+      '<div class="card"><div class="card-head"><div><h2>Daftar rencana</h2><p class="muted small">Jadwal kunjungan yang sudah dibuat.</p></div>' +
+      '<button class="btn btn-small btn-plain" data-act="refresh-beats">Muat ulang</button></div><div id="beat-plan-rows">' + beatPlanRows() + '</div></div>';
   }
-  function outletName(id) { const outlet = state.outletList.find((o) => String(o.outlet_id) === String(id)); return outlet ? outlet.outlet_name : ''; }
+
+  function outletName(id) { return activeOutletIndex().byId.get(String(id))?.outlet_name || ''; }
   function userName(id) { const user = state.users.find((u) => String(u.user_id) === String(id)); return user ? user.full_name : ''; }
   function fieldVal(form, name) { const node = form.elements.namedItem(name); if (!node) return ''; if (node.type === 'checkbox') return node.checked ? 'Ya' : 'Tidak'; return String(node.value == null ? '' : node.value).trim(); }
   function formPhoto(key) { return state.photos[key] || null; }
@@ -2140,6 +2170,9 @@
     currentMapFilter = 'all';
     mapDirectory = { items: null, status: 'idle', pending: null };
     clearTimeout(outletSearchTimer);
+    cancelAnimationFrame(outletSearchFrame);
+    outletCatalog = { index: null, status: 'idle', pending: null };
+    state.beatPicker = emptyBeatPicker();
     state.outletBrowse = null;
     state.outletQuery = '';
     state.outletFilter = 'all';
@@ -2317,15 +2350,22 @@
         state.selectedOutlet = newOutlet;
         state.inputType = 'visit';
         state.page = 'input';
+        if (outletCatalog.index) loadOutletCatalog(true);
         toast('Outlet NOO ' + newOutlet.outlet_name + ' berhasil didaftarkan! Melanjutkan ke survey...', 'ok');
         render();
       } else if (type === 'createOutlet') {
         await apiPost('createOutlet',{outlet_id:uid('OUT'),outlet_name:fieldVal(form,'new_outlet_name'),city:fieldVal(form,'new_outlet_city'),area:fieldVal(form,'new_outlet_area'),address:fieldVal(form,'new_outlet_address'),type:fieldVal(form,'new_outlet_type'),segment_final:fieldVal(form,'new_outlet_segment'),priority:fieldVal(form,'new_outlet_priority'),contact_name:fieldVal(form,'new_outlet_contact'),contact_phone:fieldVal(form,'new_outlet_phone')},{allowQueue:false});
-        await refreshAll(false); state.page='outlets'; toast('Outlet berhasil ditambahkan.','ok'); render(); await requestOutletPage();
+        await refreshAll(false); state.page='outlets'; toast('Outlet berhasil ditambahkan.','ok'); render(); loadOutletCatalog(true); await requestOutletPage();
       } else if (type === 'beatPlan') {
-        const checked = Array.from(form.querySelectorAll('input[name="beat_outlet_ids"]:checked')).map((c) => c.value);
+        const picked = state.beatPicker.selected;
+        const checked = [];
+        for (const entry of activeOutletIndex().entries) {
+          const id = String(entry.item.outlet_id);
+          if (picked.has(id)) checked.push(id);
+        }
+        for (const id of picked) if (!checked.includes(id)) checked.push(id);
         if (!checked.length) throw new Error('Pilih minimal 1 outlet (maksimal 20 outlet sekaligus).');
-        if (checked.length > 20) throw new Error('Maksimal 20 outlet per penugasan rute sekaligus. Anda memilih ' + checked.length + ' outlet.');
+        if (checked.length > BEAT_ASSIGNMENT_LIMIT) throw new Error('Maksimal 20 outlet per penugasan rute sekaligus. Anda memilih ' + checked.length + ' outlet.');
         
         await apiPost('saveBeatPlan', {
           date: fieldVal(form, 'beat_date'),
@@ -2338,6 +2378,7 @@
           planned: true
         }, { allowQueue: false });
         
+        state.beatPicker = emptyBeatPicker();
         form.reset();
         await loadBeatPlan();
         toast('Berhasil menetapkan ' + checked.length + ' outlet untuk rencana kunjungan FM!', 'ok');
@@ -2374,60 +2415,190 @@
     const cached = await metaGet('outlets'); if (cached) state.outletList = cached;
   }
 
-  function localOutletPage(outlets, params, note) {
-    const q = params.q.toLowerCase();
-    const matches = outlets.filter((outlet) => {
-      const status = String(outlet.status || '').toUpperCase();
-      if (params.filter === 'qualified' && !outlet.is_qualified && status !== 'QUALIFIED') return false;
-      if (params.filter === 'prospect' && !outlet.is_prospect && !status.includes('UNVERIFIED') && !status.includes('BELUM')) return false;
-      if (params.filter === 'P1' && String(outlet.priority).toUpperCase() !== 'P1') return false;
-      return !q || [outlet.outlet_name, outlet.city, outlet.area, outlet.address, outlet.segment_final,
-        outlet.segment_indicative, outlet.priority, outlet.outlet_id].join(' ').toLowerCase().includes(q);
+  let outletCatalog = { index: null, status: 'idle', pending: null };
+  let previewOutletIndex = null;
+  const outletSort = new Intl.Collator('id');
+
+  function buildOutletIndex(items) {
+    const byId = new Map();
+    for (const item of items) {
+      if (item.outlet_id != null && String(item.outlet_id).trim()) byId.set(String(item.outlet_id), item);
+    }
+    const cities = new Map();
+    const entries = [...byId.values()].sort((a, b) =>
+      outletSort.compare(a.priority || 'P9', b.priority || 'P9') ||
+      outletSort.compare(a.outlet_name || '', b.outlet_name || '') ||
+      outletSort.compare(String(a.outlet_id), String(b.outlet_id))
+    ).map((item) => {
+      const status = String(item.status || '').toUpperCase();
+      const cityName = String(item.city || '').trim();
+      const city = cityName.toLowerCase();
+      if (city && !cities.has(city)) cities.set(city, cityName);
+      return {
+        item, city,
+        search: [item.outlet_name, item.city, item.area, item.address, item.segment_final,
+          item.segment_indicative, item.priority, item.outlet_id].join(' ').toLowerCase(),
+        qualified: item.is_qualified || status === 'QUALIFIED',
+        prospect: item.is_prospect || status.includes('UNVERIFIED') || status.includes('BELUM'),
+        P1: String(item.priority).toUpperCase() === 'P1'
+      };
     });
-    const end = params.offset + params.limit;
-    return { items: matches.slice(params.offset, end), total: matches.length, offset: params.offset,
-      nextOffset: end < matches.length ? end : null, note };
+    return { items, entries, byId, cities: [...cities].sort((a, b) => outletSort.compare(a[1], b[1])) };
+  }
+
+  function activeOutletIndex() {
+    if (outletCatalog.index) return outletCatalog.index;
+    if (previewOutletIndex?.items !== state.outletList) previewOutletIndex = buildOutletIndex(state.outletList);
+    return previewOutletIndex;
+  }
+
+  function outletMatches(index, query, filter = 'all', city = '') {
+    const q = query.trim().toLowerCase();
+    return index.entries.filter((entry) => (!q || entry.search.includes(q)) &&
+      (filter === 'all' || entry[filter]) && (!city || entry.city === city));
+  }
+
+  function outletPageFromMatches(matches, offset, limit, note = '') {
+    const start = matches.length ? Math.min(offset, Math.floor((matches.length - 1) / limit) * limit) : 0;
+    return {
+      items: matches.slice(start, start + limit).map((entry) => entry.item),
+      total: matches.length, offset: start, nextOffset: start + limit < matches.length ? start + limit : null, note
+    };
+  }
+
+  function catalogNote() {
+    if (!navigator.onLine) return outletCatalog.index ? 'Offline. Menampilkan katalog outlet tersimpan.' :
+      'Offline. Pencarian hanya mencakup outlet yang tersimpan di perangkat ini.';
+    if (outletCatalog.status === 'loading' && !outletCatalog.index) return 'Memuat katalog seluruh outlet…';
+    if (outletCatalog.status === 'legacy' && !outletCatalog.index) return 'Perbarui Apps Script untuk membuka katalog seluruh outlet.';
+    if (outletCatalog.status === 'error') return 'Katalog terbaru belum bisa dimuat. Gunakan Muat ulang data untuk mencoba lagi.';
+    return '';
+  }
+
+  function showIndexedOutletPage(offset = 0) {
+    const matches = outletMatches(activeOutletIndex(), state.outletQuery, state.outletFilter);
+    state.outletBrowse = outletPageFromMatches(matches, offset, OUTLET_PAGE_SIZE, catalogNote());
+    renderOutletResults();
+  }
+
+  function refreshCatalogScreens() {
+    if (state.page === 'outlets' && outletCatalog.index) showIndexedOutletPage(state.outletBrowse?.offset || 0);
+    if (state.page === 'beatplan') {
+      renderBeatPicker(true);
+      renderBeatPlanRows();
+    }
+  }
+
+  function outletCatalogKey() {
+    return 'outletCatalog:' + state.user.user_id + ':' + state.user.role;
+  }
+
+  function acceptOutletCatalog(items, fromMap = false) {
+    const savedItems = fromMap ? items.map(({ visit, ...item }) => item) : items;
+    outletCatalog.index = buildOutletIndex(savedItems);
+    outletCatalog.status = 'ready';
+    metaPut(outletCatalogKey(), savedItems).catch(() => {});
+    refreshCatalogScreens();
+  }
+
+  function loadOutletCatalog(force = false) {
+    if (!state.token || !state.user) return;
+    const catalog = outletCatalog;
+    if (catalog.pending) return catalog.pending;
+    if (!force && catalog.status !== 'idle') return;
+    const token = state.token;
+    const key = outletCatalogKey();
+    const current = () => outletCatalog === catalog && state.token === token;
+    catalog.status = 'loading';
+    if (state.page === 'beatplan') renderBeatPicker();
+    catalog.pending = Promise.resolve().then(async () => {
+      try {
+        if (!catalog.index) {
+          const cached = await metaGet(key).catch(() => null);
+          if (!current()) return;
+          if (Array.isArray(cached) && !catalog.index) {
+            catalog.index = buildOutletIndex(cached);
+            refreshCatalogScreens();
+          }
+        }
+        if (!navigator.onLine) {
+          catalog.status = 'offline';
+          return;
+        }
+        if (!force && mapDirectory.pending) await mapDirectory.pending;
+        if (!current() || (!force && catalog.status === 'ready')) return;
+        const result = await apiGet('outletCatalog', {}, { timeout: 45000 });
+        if (!Array.isArray(result.items)) throw new Error('Permintaan data tidak dikenali.');
+        if (current()) acceptOutletCatalog(result.items);
+      } catch (error) {
+        if (current()) catalog.status = !navigator.onLine ? 'offline' :
+          /Permintaan data tidak dikenali/i.test(error.message) ? 'legacy' : 'error';
+      } finally {
+        catalog.pending = null;
+        if (current()) refreshCatalogScreens();
+      }
+    });
+    return catalog.pending;
   }
 
   let outletSearchTimer;
+  let outletSearchFrame;
   let outletRequest = 0;
-  function requestOutletPage(offset = 0, delay = 0) {
+
+  function scheduleOutletSearch() {
     clearTimeout(outletSearchTimer);
+    cancelAnimationFrame(outletSearchFrame);
+    ++outletRequest;
+    if (!outletCatalog.index && navigator.onLine && outletCatalog.status === 'legacy' && state.outletQuery.trim()) {
+      outletSearchTimer = setTimeout(() => requestOutletPage(), 250);
+    } else {
+      outletSearchFrame = requestAnimationFrame(() => requestOutletPage());
+    }
+  }
+
+  async function requestOutletPage(offset = 0) {
+    clearTimeout(outletSearchTimer);
+    cancelAnimationFrame(outletSearchFrame);
     const request = ++outletRequest;
     const token = state.token;
     const current = () => request === outletRequest && state.token === token && state.page === 'outlets';
-    const params = { q: state.outletQuery.trim(), filter: state.outletFilter, offset, limit: OUTLET_PAGE_SIZE };
-    state.outletBrowse = { loading: true, offset };
-    renderOutletResults();
 
-    const load = async () => {
+    const loading = loadOutletCatalog();
+    if (outletCatalog.index || !navigator.onLine) {
+      showIndexedOutletPage(offset);
+      return;
+    }
+    if (loading) {
+      showIndexedOutletPage(offset);
+      await loading;
       if (!current()) return;
-      try {
-        let page;
-        if (navigator.onLine) {
-          const result = await apiGet('outlets', params);
-          if (!Array.isArray(result.items)) throw new Error('Respons daftar outlet belum lengkap.');
-          if (Number.isSafeInteger(result.offset) && Number.isSafeInteger(result.total)) {
-            page = { items: result.items, offset: result.offset, total: result.total, nextOffset: result.nextOffset ?? null };
-          } else {
-            const note = result.total > result.items.length ? 'Server masih memakai batas daftar lama. Hubungi admin untuk memperbarui Apps Script.' : '';
-            page = localOutletPage(result.items, params, note);
-          }
-        } else {
-          const cached = state.outletList.length ? state.outletList : (await metaGet('outlets') || []);
-          page = localOutletPage(cached, params, 'Offline. Pencarian hanya mencakup outlet yang tersimpan di perangkat ini.');
-        }
-        if (!current()) return;
-        if (offset > 0 && !page.items.length) return requestOutletPage();
-        state.outletBrowse = page;
-      } catch (error) {
-        if (!current()) return;
-        state.outletBrowse = { offset, error: error.message || 'Coba muat ulang daftar outlet.' };
+      if (outletCatalog.index || !navigator.onLine) {
+        showIndexedOutletPage(offset);
+        return;
       }
-      renderOutletResults();
-    };
-    if (delay) outletSearchTimer = setTimeout(load, delay);
-    else return load();
+    }
+
+    const params = { q: state.outletQuery.trim(), filter: state.outletFilter, offset, limit: OUTLET_PAGE_SIZE };
+    try {
+      const result = await apiGet('outlets', params);
+      if (!current()) return;
+      if (outletCatalog.index) {
+        showIndexedOutletPage(offset);
+        return;
+      }
+      if (!Array.isArray(result.items)) throw new Error('Respons daftar outlet belum lengkap.');
+      if (Number.isSafeInteger(result.offset) && Number.isSafeInteger(result.total)) {
+        if (offset > 0 && !result.items.length) return requestOutletPage();
+        state.outletBrowse = { items: result.items, offset: result.offset, total: result.total, nextOffset: result.nextOffset ?? null };
+      } else {
+        const note = result.total > result.items.length ? 'Server masih memakai batas daftar lama. Hubungi admin untuk memperbarui Apps Script.' : '';
+        state.outletBrowse = outletPageFromMatches(outletMatches(buildOutletIndex(result.items), params.q, params.filter), offset, OUTLET_PAGE_SIZE, note);
+      }
+    } catch (error) {
+      if (!current()) return;
+      state.outletBrowse = { offset, error: error.message || 'Coba muat ulang daftar outlet.' };
+    }
+    renderOutletResults();
   }
 
   async function loadReports() { if (!navigator.onLine) { state.reports = await metaGet('reports') || state.reports; return; } const result = await apiGet('reports',{limit:100}); state.reports = result; await metaPut('reports', result); }
@@ -2435,7 +2606,7 @@
   async function loadBeatPlan() { if (!navigator.onLine) { state.beatPlan = await metaGet('beatPlan') || state.beatPlan; return; } const result = await apiGet('beatPlan'); state.beatPlan = result.items || []; await metaPut('beatPlan', state.beatPlan); }
   function selectOutlet(id) {
     const matchesId = (outlet) => String(outlet.outlet_id) === String(id);
-    const item = state.outletBrowse?.items?.find(matchesId) || state.outletList.find(matchesId);
+    const item = state.outletBrowse?.items?.find(matchesId) || activeOutletIndex().byId.get(String(id));
     if (!item) { toast('Outlet tidak ditemukan. Refresh daftar outlet.', 'bad'); return; }
     if (state.user.role === 'FM' && (!state.openAttendance || String(state.openAttendance.outlet_id || '') !== String(id))) { toast('FM hanya dapat membuka input pada outlet yang sedang di-Check In. Mulai dari Rencana Kunjungan.', 'bad'); return; }
     state.selectedOutlet = item;
@@ -2502,7 +2673,7 @@
     try {
       if (state.page === 'reports') { await loadReports(); }
       if (state.page === 'users') await loadUsers();
-      if (state.page === 'beatplan') { await Promise.all([loadBeatPlan(), loadUsers(), loadOutlets()]); }
+      if (state.page === 'beatplan') { await Promise.all([loadBeatPlan(), loadUsers(), loadOutletCatalog()]); }
       if (state.page === 'createOutlet') await loadOutlets();
     } catch (error) { if (navigator.onLine) toast(error.message || 'Data tidak berhasil dimuat.', 'bad'); }
   }
@@ -2553,6 +2724,7 @@
       }
       else if (act === 'refresh') {
         await refreshAll(true);
+        if (state.page === 'outlets' || state.page === 'beatplan') await loadOutletCatalog(true);
         if (state.page === 'outlets') await requestOutletPage(state.outletBrowse?.offset || 0);
       }
       else if (act === 'refresh-reports') { await loadReports(); render(); toast('Laporan diperbarui.','ok'); }
@@ -2594,45 +2766,32 @@
         if (form) form.dispatchEvent(new Event('change', { bubbles: true }));
       }
       else if (act === 'beat-select-20') {
-        const form = document.querySelector('form[data-form="beatPlan"]');
-        if (!form) return;
-        const visibleRows = Array.from(form.querySelectorAll('.beat-outlet-row')).filter(r => r.style.display !== 'none');
-        form.querySelectorAll('input[name="beat_outlet_ids"]').forEach(c => {
-          c.checked = false;
-          const r = c.closest('.beat-outlet-row');
-          if (r) r.classList.remove('is-selected');
-        });
-        const toCheck = visibleRows.slice(0, 20);
-        toCheck.forEach(r => {
-          const cb = r.querySelector('input[name="beat_outlet_ids"]');
-          if (cb) {
-            cb.checked = true;
-            r.classList.add('is-selected');
-          }
-        });
-        const badge = document.getElementById('beat-counter-tag');
-        if (badge) {
-          badge.textContent = toCheck.length + ' / 20 Outlet Terpilih';
-          badge.className = 'tag green beat-counter-tag';
+        const selected = state.beatPicker.selected;
+        const previous = selected.size;
+        for (const outlet of beatOutletPage().items) {
+          if (selected.size >= BEAT_ASSIGNMENT_LIMIT) break;
+          selected.add(String(outlet.outlet_id));
         }
-        toast(toCheck.length + ' outlet berhasil dipilih.', 'ok');
+        renderBeatSelection();
+        if (selected.size > previous) toast((selected.size - previous) + ' outlet ditambahkan ke pilihan.', 'ok');
       }
-      else if (act === 'beat-clear-selection') {
-        const form = document.querySelector('form[data-form="beatPlan"]');
-        if (!form) return;
-        form.querySelectorAll('input[name="beat_outlet_ids"]').forEach(c => {
-          c.checked = false;
-          const r = c.closest('.beat-outlet-row');
-          if (r) r.classList.remove('is-selected');
-        });
-        const badge = document.getElementById('beat-counter-tag');
-        if (badge) {
-          badge.textContent = '0 / 20 Outlet Terpilih';
-          badge.className = 'tag yellow beat-counter-tag';
+      else if (act === 'beat-clear-selection' || act === 'beat-remove-outlet') {
+        if (act === 'beat-clear-selection') state.beatPicker.selected.clear();
+        else state.beatPicker.selected.delete(button.dataset.id);
+        renderBeatSelection();
+        if (act === 'beat-remove-outlet') {
+          ($('.beat-selection button') || $('[data-act="beat-clear-selection"]'))?.focus({ preventScroll: true });
         }
-        toast('Pilihan outlet dikosongkan.', 'ok');
       }
-      else if (act === 'refresh-beats') { await loadBeatPlan(); render(); }
+      else if (act === 'beat-page') {
+        state.beatPicker.offset = Math.max(0, state.beatPicker.offset + Number(button.dataset.beatStep) * BEAT_PAGE_SIZE);
+        renderBeatPicker();
+        if (button.disabled) $('#beat-outlet-search')?.focus({ preventScroll: true });
+      }
+      else if (act === 'refresh-beats') {
+        await Promise.all([loadBeatPlan(), loadOutletCatalog(true)]);
+        renderBeatPlanRows();
+      }
       else if (act === 'checkin') await attendanceAction('checkin');
       else if (act === 'checkout') await attendanceAction('checkout');
       else if (act === 'sync') await syncQueue();
@@ -2732,6 +2891,10 @@
   });
 
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target.id === 'beat-outlet-search' && !event.isComposing) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'Tab' && state.drawerOpen && tabletNavigation.matches && !$('.modal[open]')) {
       const buttons = $$('.app-sidebar button:not(:disabled)').filter((button) => button.getClientRects().length);
       const first = buttons[0];
@@ -2760,7 +2923,7 @@
   document.addEventListener('input', (e) => {
     if (e.target.id === 'outlet-search') {
       state.outletQuery = e.target.value;
-      if (!e.isComposing) requestOutletPage(0, navigator.onLine && state.outletQuery.trim() ? 250 : 0);
+      if (!e.isComposing) scheduleOutletSearch();
       return;
     }
     const form = e.target.closest('form');
@@ -2771,6 +2934,12 @@
       if (form.dataset.form === 'exportClient') {
         state.clientExportRange = { from: fieldVal(form, 'from'), to: fieldVal(form, 'to') };
       }
+    }
+    if (e.target.id === 'beat-outlet-search') {
+      state.beatPicker.query = e.target.value;
+      state.beatPicker.offset = 0;
+      if (!e.isComposing) renderBeatPicker();
+      return;
     }
     if (e.target && e.target.classList.contains('ms-search-input')) {
       const targetId = e.target.dataset.msSearch;
@@ -2798,6 +2967,20 @@
   document.addEventListener('submit', handleSubmit);
   document.addEventListener('change', async (event) => {
     const input = event.target;
+    if (input.id === 'beat-city-filter') {
+      state.beatPicker.city = input.value;
+      state.beatPicker.offset = 0;
+      renderBeatPicker();
+      return;
+    }
+    if (input.name === 'beat_outlet_ids' && input.form?.dataset.form === 'beatPlan') {
+      const selected = state.beatPicker.selected;
+      if (!input.checked) selected.delete(input.value);
+      else if (selected.size < BEAT_ASSIGNMENT_LIMIT) selected.add(input.value);
+      else toast('Maksimal penugasan sekaligus adalah 20 outlet.', 'bad');
+      renderBeatSelection();
+      return;
+    }
     if (input && input.dataset && input.dataset.photo) {
       const key = input.dataset.photo; const preview = $('[data-preview-for="' + key + '"]');
       try {
@@ -2808,8 +2991,8 @@
       } catch (error) { delete state.photos[key]; if (preview) preview.innerHTML=''; showError(error); }
     }
   });
-  window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
-  window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
+  window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (['outlets','beatplan'].includes(state.page)) loadOutletCatalog(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
+  window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.page === 'beatplan') renderBeatPicker(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
 
   async function init() {
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('./sw.js').catch(() => {});
