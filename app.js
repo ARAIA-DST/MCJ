@@ -6,6 +6,7 @@
   const DB_NAME = 'trw_field_db_v1';
   const DB_VERSION = 1;
   const MIN_PASSWORD_LENGTH = 8;
+  const OUTLET_PAGE_SIZE = 100;
   const QUEUE_MAX_ITEMS = 150;
   const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
   const QUEUEABLE = new Set(['checkin','checkout','saveVisit','uploadEvidence','saveQualification','savePosm','saveEducation','saveSurvey','saveSpgSurvey','saveCompetitor','saveSpgActivation','saveInteraction','saveIssue']);
@@ -38,6 +39,7 @@
     lastActivationId: '',
     outletQuery: '',
     outletFilter: 'all',
+    outletBrowse: null,
     reportTab: 'visits',
     periodTab: 'daily',
     clientExportRange: null,
@@ -729,6 +731,11 @@
     initDashboardMap();
     if (changed) window.scrollTo(0, 0);
     if (changed || headingFocused) $('.wrap h1')?.focus({ preventScroll: true });
+    else if (focusedControl.id === 'outlet-search' && $('#outlet-search')) {
+      const search = $('#outlet-search');
+      search.focus({ preventScroll: true });
+      search.setSelectionRange(focusedControl.selectionStart, focusedControl.selectionEnd);
+    }
     else if (focusedControl.matches('.filter-chip')) {
       const { act, filter, tab } = focusedControl.dataset;
       $$('.filter-chip').find((chip) => chip.dataset.act === act && chip.dataset.filter === filter && chip.dataset.tab === tab)?.focus({ preventScroll: true });
@@ -898,145 +905,263 @@
 
   let currentLeafletMap = null;
   let currentMapFilter = 'all';
+  let mapDirectory = { items: null, status: 'idle', pending: null };
+  const MAP_FILTERS = [
+    ['all', 'Semua'], ['fm', 'Petugas FM'], ['qualified', 'Qualified'],
+    ['surveyed', 'Survey selesai'], ['prospect', 'Prospect']
+  ];
+  const CITY_CENTERS = {
+    'jakarta pusat': [-6.1818, 106.8378], 'jakarta barat': [-6.1674, 106.7637],
+    'jakarta selatan': [-6.2615, 106.8106], 'jakarta timur': [-6.2250, 106.9004],
+    'jakarta utara': [-6.1384, 106.8640], 'jakarta': [-6.2088, 106.8456],
+    'tangerang selatan': [-6.2887, 106.7179], 'tangerang': [-6.1783, 106.6319],
+    'bekasi': [-6.2383, 106.9756], 'depok': [-6.4025, 106.7942], 'bogor': [-6.5971, 106.8060]
+  };
 
   function mapCardHtml(mapId = 'dashboard-map') {
-    const outlets = state.outletList || [];
-    const total = outlets.length;
-    const qualCount = outlets.filter((o) => o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED').length;
-    const srvVisits = (state.reports && state.reports.visits) || [];
-    const srvCount = srvVisits.length;
-    const prospectCount = outlets.filter((o) => o.is_prospect || !o.segment_final || String(o.status).toUpperCase().includes('UNVERIFIED') || String(o.status).toUpperCase().includes('BELUM')).length;
-    const fmList = (state.dashboard && state.dashboard.fmLocations) || state.fmLocations || [];
-    const fmCount = fmList.length;
-
-    const filters = [
-      ['all', 'Semua', total + fmCount], ['fm', 'Petugas FM', fmCount],
-      ['qualified', 'Qualified', qualCount], ['surveyed', 'Survey selesai', srvCount], ['prospect', 'Prospect', prospectCount]
-    ];
+    const fmCount = (state.dashboard?.fmLocations || state.fmLocations).length;
     return '<section class="card dashboard-map-card">' +
       '<div class="card-head"><div><h2>Peta outlet dan petugas FM</h2><p>Lokasi outlet, status survey, dan posisi terakhir petugas.</p></div>' +
       '<span class="status-pill ' + (fmCount ? 'online">Pelacakan aktif' : '">Belum ada posisi FM') + '</span></div>' +
       '<div class="filter-row" role="group" aria-label="Filter peta">' +
-        filters.map(([id, label, count]) => filterButton('map-filter', id, label + ' (' + fmtNum(count) + ')', currentMapFilter === id)).join('') +
-      '</div><div id="' + mapId + '" class="dashboard-map-container" role="region" aria-label="Peta outlet dan petugas FM"></div></section>';
+      MAP_FILTERS.map(([id, label]) => filterButton('map-filter', id, label, currentMapFilter === id)).join('') +
+      '</div><p class="small muted map-data-status" role="status"></p>' +
+      '<div id="' + mapId + '" class="dashboard-map-container" role="region" aria-label="Peta outlet dan petugas FM"></div>' +
+      '<details class="map-unlocated" hidden><summary></summary><div></div></details></section>';
+  }
+
+  function loadMapDirectory(force = false) {
+    const container = $('.dashboard-map-container');
+    if (!state.user || !container || mapDirectory.pending || (!force && mapDirectory.status !== 'idle')) return;
+    const directory = mapDirectory;
+    const token = state.token;
+    const cacheKey = 'mapOutlets:' + state.user.user_id + ':' + state.user.role;
+    const current = () => state.token === token && mapDirectory === directory;
+    directory.status = 'loading';
+    $('.map-data-status').textContent = 'Memuat seluruh data peta…';
+    directory.pending = Promise.resolve().then(async () => {
+      try {
+        if (!navigator.onLine) {
+          directory.items = directory.items || await metaGet(cacheKey).catch(() => null);
+          directory.status = 'offline';
+          return;
+        }
+        const data = await apiGet('outletMap', {}, { timeout: 45000 });
+        if (!Array.isArray(data.items)) throw new Error('Permintaan data tidak dikenali.');
+        if (!current()) return;
+        directory.items = data.items;
+        directory.status = 'ready';
+        await metaPut(cacheKey, data.items).catch(() => {});
+      } catch (error) {
+        directory.items = directory.items || await metaGet(cacheKey).catch(() => null);
+        directory.status = !navigator.onLine ? 'offline' : /Permintaan data tidak dikenali/i.test(error.message) ? 'legacy' : 'error';
+      } finally {
+        directory.pending = null;
+        if (current() && $('.dashboard-map-container')) initDashboardMap();
+      }
+    });
+    return directory.pending;
+  }
+
+  function coordinatePair(row) {
+    if (!row) return null;
+    const values = [row.lat, row.lng];
+    if (values.some((value) => !['number', 'string'].includes(typeof value) || !String(value).trim())) return null;
+    const [lat, lng] = values.map(Number);
+    return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
+      (lat !== 0 || lng !== 0) ? [lat, lng] : null;
+  }
+
+  function outletMapPoints() {
+    const recentVisits = new Map();
+    if (!mapDirectory.items) {
+      for (const visit of state.reports?.visits || []) {
+        const id = String(visit.outlet_id || '');
+        if (id && !recentVisits.has(id)) recentVisits.set(id, visit);
+      }
+    }
+    return (mapDirectory.items || state.outletList).map((outlet) => {
+      const recent = recentVisits.get(String(outlet.outlet_id));
+      const visit = outlet.visit || (recent && {
+        name: recent.user_name || userName(recent.user_id) || 'FM',
+        date: recent.visit_date || recent.created_at
+      });
+      const actual = coordinatePair(outlet) || coordinatePair(recent);
+      const city = String(outlet.city || '').toLowerCase();
+      const cityKey = actual ? '' : Object.keys(CITY_CENTERS).find((key) => city.includes(key));
+      const status = String(outlet.status || '').toUpperCase();
+      return {
+        outlet, visit, coords: actual || CITY_CENTERS[cityKey], approximate: Boolean(cityKey),
+        qualified: outlet.is_qualified || status === 'QUALIFIED',
+        prospect: outlet.is_prospect || !outlet.segment_final || status.includes('UNVERIFIED') || status.includes('BELUM')
+      };
+    });
+  }
+
+  function outletPopup(point) {
+    const { outlet, visit, coords, approximate, qualified, prospect } = point;
+    const tags = qualified ? ['green', 'QUALIFIED'] : visit ? ['yellow', 'SURVEY SELESAI'] :
+      prospect ? ['blue', 'PROSPECT'] : ['gray', outlet.status || 'Outlet'];
+    const segment = outlet.segment_final || outlet.segment_indicative || 'Belum diklasifikasi';
+    const address = [outlet.address, outlet.area, outlet.city].filter(Boolean).join(', ');
+    const query = coords && !approximate ? coords.join(',') : [outlet.outlet_name, address].filter(Boolean).join(', ');
+    const mapsUrl = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query);
+    return '<div class="map-popup-content">' +
+      '<div class="map-popup-tags"><span class="map-popup-tag ' + tags[0] + '">' + esc(tags[1]) + '</span><span class="map-popup-tag gray">' + esc(segment) + '</span></div>' +
+      '<div class="map-popup-title">' + esc(outlet.outlet_name || 'Outlet') + '</div>' +
+      '<p class="map-popup-meta">' + esc(address || 'Alamat belum tersedia') + '</p>' +
+      (approximate ? '<p class="map-popup-meta">Perkiraan kota. Koordinat outlet belum tersedia.</p>' : '') +
+      (!coords ? '<p class="map-popup-meta">Lokasi peta belum tersedia.</p>' : '') +
+      (visit ? '<p class="map-popup-meta">Survei oleh ' + esc(visit.name) + ' · ' + esc(fmtDate(visit.date)) + '</p>' : '') +
+      (query ? '<a href="' + mapsUrl + '" target="_blank" rel="noopener" class="map-popup-link">' +
+        (coords && !approximate ? 'Buka di Google Maps' : 'Cari alamat di Google Maps') + '</a>' : '') + '</div>';
+  }
+
+  function mapOutletGroup(points) {
+    const content = document.createElement('div');
+    content.className = 'map-outlet-group';
+    const pageSize = 20;
+    let offset = 0;
+    function paint() {
+      const end = Math.min(offset + pageSize, points.length);
+      content.innerHTML = '<p class="small muted" role="status">' +
+        fmtNum(offset + 1) + '–' + fmtNum(end) + ' dari ' + fmtNum(points.length) + ' outlet</p>' +
+        '<div class="map-outlet-group-list">' + points.slice(offset, end).map((point) => {
+          return '<details><summary>' + esc(point.outlet.outlet_name || point.outlet.outlet_id || 'Outlet') +
+            '</summary>' + outletPopup(point) + '</details>';
+        }).join('') + '</div>' +
+        (points.length > pageSize ? '<div class="map-outlet-group-controls">' +
+          '<button type="button" class="btn btn-small btn-plain" data-map-step="-1"' + (offset === 0 ? ' disabled' : '') + '>Sebelumnya</button>' +
+          '<button type="button" class="btn btn-small btn-plain" data-map-step="1"' + (end === points.length ? ' disabled' : '') + '>Berikutnya</button></div>' : '');
+    }
+    content.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-map-step]');
+      if (!button) return;
+      offset += Number(button.dataset.mapStep) * pageSize;
+      paint();
+      const next = $('[data-map-step="' + button.dataset.mapStep + '"]:not(:disabled)', content);
+      (next || $('summary', content))?.focus({ preventScroll: true });
+    });
+    paint();
+    return content;
+  }
+
+  function mapCountIcon(count) {
+    return L.divIcon({ className: 'map-count-icon', html: '<span>' + fmtNum(count) + '</span>', iconSize: [48, 38] });
+  }
+
+  function showMapOutlets(map, points, bounds) {
+    const byCoordinates = new Map();
+    points.forEach((point) => {
+      if (!point.coords) return;
+      const key = point.coords.join(',');
+      if (!byCoordinates.has(key)) byCoordinates.set(key, []);
+      byCoordinates.get(key).push(point);
+    });
+
+    const markers = Array.from(byCoordinates.values(), (group) => {
+      const point = group[0];
+      bounds.push(point.coords);
+      const kind = point.qualified ? ['green','Q'] : point.visit ? ['yellow','S'] : point.prospect ? ['blue','P'] : ['gray','O'];
+      const icon = group.length > 1 ? mapCountIcon(group.length) : L.divIcon({
+        className: 'map-custom-marker',
+        html: '<div class="map-pin pin-' + kind[0] + (point.approximate ? ' map-pin-approximate' : '') + '"><div class="map-pin-inner">' + kind[1] + '</div></div>',
+        iconSize: [30, 30], iconAnchor: [15, 30], popupAnchor: [0, -28]
+      });
+      const title = group.length > 1 ? fmtNum(group.length) + ' outlet di lokasi ini' : point.outlet.outlet_name || 'Outlet';
+      const marker = L.marker(point.coords, { icon, title, alt: title });
+      marker.outletPoints = group;
+      return marker.bindPopup(() => group.length === 1 ? outletPopup(point) : mapOutletGroup(group));
+    });
+
+    if (!L.markerClusterGroup || markers.length < 80) {
+      L.layerGroup(markers).addTo(map);
+      return;
+    }
+    const clusters = L.markerClusterGroup({
+      maxClusterRadius: 52, showCoverageOnHover: false, animate: false,
+      spiderfyOnMaxZoom: false, zoomToBoundsOnClick: false,
+      iconCreateFunction(cluster) {
+        return mapCountIcon(cluster.getAllChildMarkers().reduce((count, marker) => count + marker.outletPoints.length, 0));
+      }
+    });
+    clusters.on('clusterclick clusterkeypress', (event) => {
+      if (event.type === 'clusterkeypress' && event.originalEvent?.key !== 'Enter') return;
+      const group = event.layer;
+      if (map.getZoom() < map.getMaxZoom()) group.zoomToBounds();
+      else {
+        const members = group.getAllChildMarkers().flatMap((marker) => marker.outletPoints);
+        L.popup().setLatLng(group.getLatLng()).setContent(mapOutletGroup(members)).openOn(map);
+      }
+    });
+    clusters.addLayers(markers).addTo(map);
+  }
+
+  function updateMapCard(points, visible, fmCount) {
+    const counts = {
+      all: points.length + fmCount, fm: fmCount, qualified: points.filter((point) => point.qualified).length,
+      surveyed: points.filter((point) => point.visit).length, prospect: points.filter((point) => point.prospect).length
+    };
+    MAP_FILTERS.forEach(([id, label]) => {
+      const button = $('[data-act="map-filter"][data-filter="' + id + '"]');
+      const active = currentMapFilter === id;
+      button.textContent = label + ' (' + fmtNum(counts[id]) + ')';
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    const status = {
+      idle: 'Memuat seluruh data peta…',
+      loading: 'Memuat seluruh data peta…',
+      ready: fmtNum(points.length) + ' outlet dimuat.',
+      offline: (mapDirectory.items ? 'Offline. Menampilkan ' : 'Offline. Pratinjau ') + fmtNum(points.length) + ' outlet tersimpan.',
+      legacy: 'Server belum mendukung peta lengkap. Perbarui deployment Apps Script.',
+      error: 'Peta lengkap gagal dimuat. Gunakan Muat ulang data untuk mencoba lagi.'
+    }[mapDirectory.status];
+    const approximate = visible.filter((point) => point.approximate).length;
+    $('.map-data-status').textContent = status + (approximate ? ' ' + fmtNum(approximate) + ' outlet ditampilkan di titik perkiraan kota.' : '');
+    const unlocated = visible.filter((point) => !point.coords);
+    const details = $('.map-unlocated');
+    details.hidden = !unlocated.length;
+    $('summary', details).textContent = fmtNum(unlocated.length) + ' outlet tanpa lokasi peta';
+    const body = $('div', details);
+    body.replaceChildren();
+    const showMissing = () => {
+      if (details.open && unlocated.length && !body.hasChildNodes()) body.append(mapOutletGroup(unlocated));
+    };
+    details.ontoggle = showMissing;
+    showMissing();
   }
 
   function initDashboardMap(mapId) {
-    const targetId = mapId || (state.user && state.user.role === 'CLIENT' ? 'dashboard-map-client' : 'dashboard-map');
+    const targetId = mapId || (state.user?.role === 'CLIENT' ? 'dashboard-map-client' : 'dashboard-map');
     const container = document.getElementById(targetId);
     if (currentLeafletMap) {
-      try { currentLeafletMap.remove(); } catch (_) {}
+      currentLeafletMap.stop();
+      currentLeafletMap.remove();
       currentLeafletMap = null;
     }
     if (!container || typeof L === 'undefined') return;
 
-    const defaultCenter = [-6.2088, 106.8456];
-    const map = L.map(container, { scrollWheelZoom: false }).setView(defaultCenter, 11);
+    const map = L.map(container, { scrollWheelZoom: false, zoomAnimation: false }).setView([-6.2088, 106.8456], 11);
     currentLeafletMap = map;
-
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       referrerPolicy: 'strict-origin-when-cross-origin',
       attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
     }).addTo(map);
 
-    const outlets = state.outletList || [];
-    const visits = (state.reports && state.reports.visits) || [];
-    const visitMap = new Map();
-    visits.forEach((v) => { if (v.outlet_id && !visitMap.has(String(v.outlet_id))) visitMap.set(String(v.outlet_id), v); });
-
-    const cityCoords = {
-      'jakarta pusat': [-6.1818, 106.8378],
-      'jakarta barat': [-6.1674, 106.7637],
-      'jakarta selatan': [-6.2615, 106.8106],
-      'jakarta timur': [-6.2250, 106.9004],
-      'jakarta utara': [-6.1384, 106.8640],
-      'jakarta': [-6.2088, 106.8456],
-      'tangerang selatan': [-6.2887, 106.7179],
-      'tangerang': [-6.1783, 106.6319],
-      'bekasi': [-6.2383, 106.9756],
-      'depok': [-6.4025, 106.7942],
-      'bogor': [-6.5971, 106.8060]
-    };
-
+    const points = outletMapPoints();
+    const visible = currentMapFilter === 'fm' ? [] : points.filter((point) => currentMapFilter === 'all' ||
+      (currentMapFilter === 'qualified' && point.qualified) || (currentMapFilter === 'surveyed' && point.visit) ||
+      (currentMapFilter === 'prospect' && point.prospect));
+    const fmLocations = state.dashboard?.fmLocations || state.fmLocations;
     const bounds = [];
-
-    if (currentMapFilter !== 'fm') { outlets.forEach((o, index) => {
-      const isQual = o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED';
-      const isProspect = o.is_prospect || !o.segment_final || String(o.status).toUpperCase().includes('UNVERIFIED') || String(o.status).toUpperCase().includes('BELUM');
-      const hasVisit = visitMap.has(String(o.outlet_id));
-      const visit = visitMap.get(String(o.outlet_id));
-
-      if (currentMapFilter === 'qualified' && !isQual) return;
-      if (currentMapFilter === 'surveyed' && !hasVisit) return;
-      if (currentMapFilter === 'prospect' && !isProspect) return;
-
-      let lat = Number(o.lat || (visit && visit.lat) || 0);
-      let lng = Number(o.lng || (visit && visit.lng) || 0);
-
-      if (!lat || !lng || isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) {
-        const cityKey = String(o.city || '').toLowerCase();
-        let foundCity = null;
-        for (const k in cityCoords) {
-          if (cityKey.includes(k)) { foundCity = cityCoords[k]; break; }
-        }
-        if (!foundCity) foundCity = defaultCenter;
-        const jitterLat = (Math.sin((index + 1) * 17) * 0.04);
-        const jitterLng = (Math.cos((index + 1) * 23) * 0.05);
-        lat = foundCity[0] + jitterLat;
-        lng = foundCity[1] + jitterLng;
-      }
-
-      let colorClass = 'pin-gray';
-      let pinSymbol = 'O';
-      let tagClass = 'gray';
-      let statusLabel = o.status || 'PROSPECT';
-
-      if (isQual) {
-        colorClass = 'pin-green';
-        pinSymbol = 'Q';
-        tagClass = 'green';
-        statusLabel = 'QUALIFIED';
-      } else if (hasVisit) {
-        colorClass = 'pin-yellow';
-        pinSymbol = 'S';
-        tagClass = 'yellow';
-        statusLabel = 'SURVEY SELESAI';
-      } else if (isProspect) {
-        colorClass = 'pin-blue';
-        pinSymbol = 'P';
-        tagClass = 'blue';
-        statusLabel = 'PROSPECT';
-      }
-
-      const icon = L.divIcon({
-        className: 'map-custom-marker',
-        html: '<div class="map-pin ' + colorClass + '"><div class="map-pin-inner">' + pinSymbol + '</div></div>',
-        iconSize: [30, 30],
-        iconAnchor: [15, 30],
-        popupAnchor: [0, -28]
-      });
-
-      const segment = o.segment_final || o.segment_indicative || 'Belum diklasifikasi';
-      const address = [o.address, o.area, o.city].filter(Boolean).join(', ') || 'Alamat dalam proses verifikasi';
-      const mapsUrl = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(lat + ',' + lng);
-
-      const popupHtml = '<div class="map-popup-content">' +
-        '<div class="map-popup-tags"><span class="map-popup-tag ' + tagClass + '">' + esc(statusLabel) + '</span><span class="map-popup-tag gray">' + esc(segment) + '</span></div>' +
-        '<div class="map-popup-title">' + esc(o.outlet_name || 'Outlet') + '</div>' +
-        '<div class="map-popup-meta">' + esc(o.city || '') + (o.area ? ' · ' + esc(o.area) : '') + '</div>' +
-        '<p class="map-popup-meta">' + esc(address) + '</p>' +
-        (visit ? '<div class="map-popup-meta">Surveyor: ' + esc(visit.user_name || userName(visit.user_id) || 'FM') + ' (' + fmtDate(visit.visit_date || visit.created_at) + ')</div>' : '') +
-        '<a href="' + mapsUrl + '" target="_blank" rel="noopener" class="map-popup-link">Buka di Google Maps</a>' +
-      '</div>';
-
-      L.marker([lat, lng], { icon: icon, title: o.outlet_name || 'Outlet', alt: statusLabel }).bindPopup(popupHtml).addTo(map);
-      bounds.push([lat, lng]);
-    }); }
+    updateMapCard(points, visible, fmLocations.length);
+    showMapOutlets(map, visible, bounds);
+    loadMapDirectory();
 
     // Render FM Live Markers when filter is 'all' or 'fm'
     if (currentMapFilter === 'all' || currentMapFilter === 'fm') {
-      const fmLocations = (state.dashboard && state.dashboard.fmLocations) || state.fmLocations || [];
       fmLocations.forEach((fm) => {
         const lat = Number(fm.lat || 0);
         const lng = Number(fm.lng || 0);
@@ -1075,7 +1200,7 @@
     }
 
     setTimeout(() => {
-      try { map.invalidateSize(); } catch (_) {}
+      if (currentLeafletMap === map) map.invalidateSize();
     }, 250);
   }
 
@@ -1266,20 +1391,37 @@
   }
 
   function outletsPage() {
-    const items = filteredOutlets();
-    const controls = '<div class="card outlet-controls"><form class="search-row" role="search"><input id="outlet-search" value="' + esc(state.outletQuery) + '" type="search" placeholder="Cari nama, area, atau alamat" aria-label="Cari outlet"><button class="btn btn-primary" type="submit" data-act="search-outlets">Cari</button></form><div class="filter-row" role="group" aria-label="Filter outlet">' + [['all','Semua'],['qualified','Qualified'],['prospect','Prospect'],['P1','Prioritas P1']].map(([id,label]) => filterButton('outlet-filter', id, label, state.outletFilter === id)).join('') + '</div><div class="form-note">Daftar prospect tetap berstatus belum terverifikasi sampai ada hasil field survey.</div></div>';
-    let list = '';
-    if (!items.length) list = '<div class="card empty-state"><strong>Outlet tidak ditemukan</strong>Coba kata kunci lain atau refresh data ketika online.</div>';
-    else list = '<div class="card"><div class="card-head"><div><h2>Daftar outlet</h2><p class="muted small">' + fmtNum(items.length) + ' hasil ditampilkan</p></div>' + (['ADMIN','PM','TL'].includes(state.user.role) ? '<button class="btn btn-small btn-primary" data-act="nav" data-page="createOutlet">Tambah outlet</button>' : '') + '</div>' + items.map((o) => outletItem(o)).join('') + '</div>';
-    return pageHead('Outlet & prospect', 'Daftar outlet sasaran dan status kualifikasi.') + controls + list;
+    const controls = '<div class="card outlet-controls"><form id="outlet-search-form" class="search-row" role="search"><input id="outlet-search" value="' + esc(state.outletQuery) + '" type="search" autocomplete="off" placeholder="Cari nama, area, atau alamat" aria-label="Cari outlet" aria-controls="outlet-results"></form><div class="filter-row" role="group" aria-label="Filter outlet">' + [['all','Semua'],['qualified','Qualified'],['prospect','Prospect'],['P1','Prioritas P1']].map(([id,label]) => filterButton('outlet-filter', id, label, state.outletFilter === id)).join('') + '</div><div class="form-note">Daftar prospect tetap berstatus belum terverifikasi sampai ada hasil field survey.</div></div>';
+    return pageHead('Outlet & prospect', 'Daftar outlet sasaran dan status kualifikasi.') + controls +
+      '<section class="card" id="outlet-results" aria-labelledby="outlet-results-title" aria-busy="' + Boolean(!state.outletBrowse || state.outletBrowse.loading) + '">' + outletResultsHtml() + '</section>';
   }
-  function filteredOutlets() {
-    let list = state.outletList.slice(); const q = state.outletQuery.toLowerCase().trim();
-    if (q) list = list.filter((o) => [o.outlet_name,o.city,o.area,o.address,o.segment_final,o.segment_indicative,o.priority].join(' ').toLowerCase().includes(q));
-    if (state.outletFilter === 'qualified') list = list.filter((o) => o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED');
-    if (state.outletFilter === 'prospect') list = list.filter((o) => o.is_prospect || String(o.status).toUpperCase().includes('UNVERIFIED') || String(o.status).toUpperCase().includes('BELUM'));
-    if (state.outletFilter === 'P1') list = list.filter((o) => String(o.priority).toUpperCase() === 'P1');
-    return list;
+  function outletResultsHtml() {
+    const result = state.outletBrowse;
+    let summary = 'Memuat daftar outlet…';
+    let content = '';
+    if (result && !result.loading) {
+      if (result.error) {
+        summary = 'Daftar outlet gagal dimuat';
+        content = '<p class="notice error" role="alert">' + esc(result.error) + '</p><button type="button" class="btn btn-plain" data-act="outlet-page" data-offset="' + result.offset + '">Coba lagi</button>';
+      } else {
+        const { items, offset, total, nextOffset, note } = result;
+        summary = items.length ? fmtNum(offset + 1) + '–' + fmtNum(offset + items.length) + ' dari ' + fmtNum(total) + ' outlet' : 'Tidak ada outlet yang cocok';
+        const controls = offset > 0 || nextOffset !== null ?
+          '<nav class="outlet-pagination" aria-label="Halaman daftar outlet">' +
+          '<button type="button" class="btn btn-plain" data-act="outlet-page" data-offset="' + Math.max(0, offset - OUTLET_PAGE_SIZE) + '"' + (offset === 0 ? ' disabled' : '') + '>Sebelumnya</button>' +
+          '<button type="button" class="btn btn-plain" data-act="outlet-page" data-offset="' + (nextOffset ?? 0) + '"' + (nextOffset === null ? ' disabled' : '') + '>Berikutnya</button></nav>' : '';
+        content = (note ? '<p class="notice warning small">' + esc(note) + '</p>' : '') + controls +
+          (items.length ? items.map(outletItem).join('') : '<div class="empty-state">Ubah kata kunci atau pilih filter lain.</div>');
+      }
+    }
+    const addButton = ['ADMIN','PM','TL'].includes(state.user.role) ? '<button type="button" class="btn btn-small btn-primary" data-act="nav" data-page="createOutlet">Tambah outlet</button>' : '';
+    return '<div class="card-head"><div><h2 id="outlet-results-title" tabindex="-1">Daftar outlet</h2><p class="muted small" role="status">' + summary + '</p></div>' + addButton + '</div>' + content;
+  }
+  function renderOutletResults() {
+    const region = $('#outlet-results');
+    if (!region) return;
+    region.innerHTML = outletResultsHtml();
+    region.setAttribute('aria-busy', String(Boolean(state.outletBrowse?.loading)));
   }
   function outletItem(o) {
     const qual = o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED';
@@ -1541,7 +1683,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.9</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.11</p>';
   }
 
   function usersPage() {
@@ -1982,6 +2124,7 @@
       else { localStorage.removeItem(STORE.openAttendance); await metaDelete('openAttendance'); }
       if (showToast) toast('Data terbaru berhasil dimuat.', 'ok');
       render();
+      if (showToast) loadMapDirectory(true);
     } catch (error) {
       if (/Sesi berakhir|Sesi tidak ditemukan|Akun tidak aktif/i.test(error.message || '')) { signOutLocal(); toast('Sesi berakhir. Login kembali.', 'bad'); }
       else if (showToast) showError(error);
@@ -1991,6 +2134,15 @@
 
   function signOutLocal() {
     state.clientExportRange = null;
+    currentLeafletMap?.stop();
+    currentLeafletMap?.remove();
+    currentLeafletMap = null;
+    currentMapFilter = 'all';
+    mapDirectory = { items: null, status: 'idle', pending: null };
+    clearTimeout(outletSearchTimer);
+    state.outletBrowse = null;
+    state.outletQuery = '';
+    state.outletFilter = 'all';
     stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null); render(); }
   async function loginSubmit(form) {
     const username = fieldVal(form, 'username');
@@ -2077,6 +2229,11 @@
   }
 
   async function handleSubmit(event) {
+    if (event.target.id === 'outlet-search-form') {
+      event.preventDefault();
+      await requestOutletPage();
+      return;
+    }
     const form = event.target.closest('form[data-form]'); if (!form) return;
     event.preventDefault(); if (form.dataset.busy === '1') return;
     const type = form.dataset.form;
@@ -2164,7 +2321,7 @@
         render();
       } else if (type === 'createOutlet') {
         await apiPost('createOutlet',{outlet_id:uid('OUT'),outlet_name:fieldVal(form,'new_outlet_name'),city:fieldVal(form,'new_outlet_city'),area:fieldVal(form,'new_outlet_area'),address:fieldVal(form,'new_outlet_address'),type:fieldVal(form,'new_outlet_type'),segment_final:fieldVal(form,'new_outlet_segment'),priority:fieldVal(form,'new_outlet_priority'),contact_name:fieldVal(form,'new_outlet_contact'),contact_phone:fieldVal(form,'new_outlet_phone')},{allowQueue:false});
-        await refreshAll(false); state.page='outlets'; toast('Outlet berhasil ditambahkan.','ok'); render();
+        await refreshAll(false); state.page='outlets'; toast('Outlet berhasil ditambahkan.','ok'); render(); await requestOutletPage();
       } else if (type === 'beatPlan') {
         const checked = Array.from(form.querySelectorAll('input[name="beat_outlet_ids"]:checked')).map((c) => c.value);
         if (!checked.length) throw new Error('Pilih minimal 1 outlet (maksimal 20 outlet sekaligus).');
@@ -2216,11 +2373,69 @@
     }
     const cached = await metaGet('outlets'); if (cached) state.outletList = cached;
   }
+
+  function localOutletPage(outlets, params, note) {
+    const q = params.q.toLowerCase();
+    const matches = outlets.filter((outlet) => {
+      const status = String(outlet.status || '').toUpperCase();
+      if (params.filter === 'qualified' && !outlet.is_qualified && status !== 'QUALIFIED') return false;
+      if (params.filter === 'prospect' && !outlet.is_prospect && !status.includes('UNVERIFIED') && !status.includes('BELUM')) return false;
+      if (params.filter === 'P1' && String(outlet.priority).toUpperCase() !== 'P1') return false;
+      return !q || [outlet.outlet_name, outlet.city, outlet.area, outlet.address, outlet.segment_final,
+        outlet.segment_indicative, outlet.priority, outlet.outlet_id].join(' ').toLowerCase().includes(q);
+    });
+    const end = params.offset + params.limit;
+    return { items: matches.slice(params.offset, end), total: matches.length, offset: params.offset,
+      nextOffset: end < matches.length ? end : null, note };
+  }
+
+  let outletSearchTimer;
+  let outletRequest = 0;
+  function requestOutletPage(offset = 0, delay = 0) {
+    clearTimeout(outletSearchTimer);
+    const request = ++outletRequest;
+    const token = state.token;
+    const current = () => request === outletRequest && state.token === token && state.page === 'outlets';
+    const params = { q: state.outletQuery.trim(), filter: state.outletFilter, offset, limit: OUTLET_PAGE_SIZE };
+    state.outletBrowse = { loading: true, offset };
+    renderOutletResults();
+
+    const load = async () => {
+      if (!current()) return;
+      try {
+        let page;
+        if (navigator.onLine) {
+          const result = await apiGet('outlets', params);
+          if (!Array.isArray(result.items)) throw new Error('Respons daftar outlet belum lengkap.');
+          if (Number.isSafeInteger(result.offset) && Number.isSafeInteger(result.total)) {
+            page = { items: result.items, offset: result.offset, total: result.total, nextOffset: result.nextOffset ?? null };
+          } else {
+            const note = result.total > result.items.length ? 'Server masih memakai batas daftar lama. Hubungi admin untuk memperbarui Apps Script.' : '';
+            page = localOutletPage(result.items, params, note);
+          }
+        } else {
+          const cached = state.outletList.length ? state.outletList : (await metaGet('outlets') || []);
+          page = localOutletPage(cached, params, 'Offline. Pencarian hanya mencakup outlet yang tersimpan di perangkat ini.');
+        }
+        if (!current()) return;
+        if (offset > 0 && !page.items.length) return requestOutletPage();
+        state.outletBrowse = page;
+      } catch (error) {
+        if (!current()) return;
+        state.outletBrowse = { offset, error: error.message || 'Coba muat ulang daftar outlet.' };
+      }
+      renderOutletResults();
+    };
+    if (delay) outletSearchTimer = setTimeout(load, delay);
+    else return load();
+  }
+
   async function loadReports() { if (!navigator.onLine) { state.reports = await metaGet('reports') || state.reports; return; } const result = await apiGet('reports',{limit:100}); state.reports = result; await metaPut('reports', result); }
   async function loadUsers() { if (!navigator.onLine) { state.users = await metaGet('users') || state.users; return; } const result = await apiGet(state.user.role === 'ADMIN' ? 'users' : 'team'); state.users = result.items || []; await metaPut('users', state.users); }
   async function loadBeatPlan() { if (!navigator.onLine) { state.beatPlan = await metaGet('beatPlan') || state.beatPlan; return; } const result = await apiGet('beatPlan'); state.beatPlan = result.items || []; await metaPut('beatPlan', state.beatPlan); }
   function selectOutlet(id) {
-    const item = state.outletList.find((o) => String(o.outlet_id) === String(id));
+    const matchesId = (outlet) => String(outlet.outlet_id) === String(id);
+    const item = state.outletBrowse?.items?.find(matchesId) || state.outletList.find(matchesId);
     if (!item) { toast('Outlet tidak ditemukan. Refresh daftar outlet.', 'bad'); return; }
     if (state.user.role === 'FM' && (!state.openAttendance || String(state.openAttendance.outlet_id || '') !== String(id))) { toast('FM hanya dapat membuka input pada outlet yang sedang di-Check In. Mulai dari Rencana Kunjungan.', 'bad'); return; }
     state.selectedOutlet = item;
@@ -2285,7 +2500,6 @@
 
   async function loadCurrentPageData() {
     try {
-      if (state.page === 'outlets') await loadOutlets();
       if (state.page === 'reports') { await loadReports(); }
       if (state.page === 'users') await loadUsers();
       if (state.page === 'beatplan') { await Promise.all([loadBeatPlan(), loadUsers(), loadOutlets()]); }
@@ -2305,6 +2519,7 @@
         button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^\S+/, button.textContent));
       }
       else if (act === 'nav') {
+        const previousPage = state.page;
         state.page = button.dataset.page || 'home';
         state.drawerOpen = false;
         if (state.page === 'input') state.inputType = '';
@@ -2312,8 +2527,10 @@
         // then refresh only the data that page needs in the background.
         render();
         const destination = state.page;
+        if (destination === 'home' && previousPage !== 'home') loadMapDirectory(true);
+        if (destination === 'outlets') await requestOutletPage();
         if (destination === 'createOutlet') loadCurrentPageData();
-        if (['outlets', 'reports', 'users', 'beatplan'].includes(destination)) {
+        if (['reports', 'users', 'beatplan'].includes(destination)) {
           const currentView = $('.wrap');
           loadCurrentPageData().then(() => {
             if (state.page === destination && currentView?.isConnected &&
@@ -2334,7 +2551,10 @@
       else if (act === 'close-drawer') {
         setDrawer(false);
       }
-      else if (act === 'refresh') await refreshAll(true);
+      else if (act === 'refresh') {
+        await refreshAll(true);
+        if (state.page === 'outlets') await requestOutletPage(state.outletBrowse?.offset || 0);
+      }
       else if (act === 'refresh-reports') { await loadReports(); render(); toast('Laporan diperbarui.','ok'); }
       else if (act === 'refresh-users') { await loadUsers(); render(); }
       else if (act === 'toggle-ms') {
@@ -2422,24 +2642,22 @@
         try { await apiGet('logout').catch(() => apiPost('logout',{}, {allowQueue:false})); } catch (_) {}
         signOutLocal(); toast('Logout aplikasi berhasil.','ok');
       }
-      else if (act === 'search-outlets') {
-        event.preventDefault();
-        state.outletQuery = $('#outlet-search') ? $('#outlet-search').value : '';
-        render();
-        if (navigator.onLine) {
-          loadOutlets().then(() => render()).catch((error) => { toast(error.message || 'Outlet gagal dimuat.', 'bad'); render(); });
-        }
+      else if (act === 'outlet-filter') {
+        state.outletFilter = button.dataset.filter || 'all';
+        $$('[data-act="outlet-filter"]').forEach((chip) => {
+          const active = chip === button;
+          chip.classList.toggle('active', active);
+          chip.setAttribute('aria-pressed', String(active));
+        });
+        await requestOutletPage();
       }
-      else if (act === 'outlet-filter') { state.outletFilter = button.dataset.filter || 'all'; render(); }
+      else if (act === 'outlet-page') {
+        await requestOutletPage(Number(button.dataset.offset));
+        if (document.activeElement === document.body) $('#outlet-results-title')?.focus({ preventScroll: true });
+      }
       else if (act === 'map-filter') {
         currentMapFilter = button.dataset.filter || 'all';
         initDashboardMap();
-        const chips = document.querySelectorAll('[data-act="map-filter"]');
-        chips.forEach((c) => {
-          const active = c.dataset.filter === currentMapFilter;
-          c.classList.toggle('active', active);
-          c.setAttribute('aria-pressed', String(active));
-        });
       }
       else if (act === 'choose-outlet') selectOutlet(button.dataset.id);
       else if (act === 'start-noo') {
@@ -2481,7 +2699,7 @@
         state.page = 'input'; state.inputType = ''; render();
       }
       else if (act === 'clear-signature') { state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; const canvas=$('#owner-signature'); if(canvas){const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);} const status=$('#signature-status'); if(status) status.textContent='Belum ditandatangani.'; }
-      else if (act === 'clear-outlet') { state.selectedOutlet=null; state.inputType=''; state.visitFlow=null; state.activationFlow=null; state.photos={}; state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; state.lastActivationId=''; state.page='outlets'; render(); }
+      else if (act === 'clear-outlet') { state.selectedOutlet=null; state.inputType=''; state.visitFlow=null; state.activationFlow=null; state.photos={}; state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; state.lastActivationId=''; state.page='outlets'; render(); await requestOutletPage(); }
       else if (act === 'start-input') { state.inputType = state.user.role === 'SPG' ? 'activation' : 'visit'; state.page='input'; render(); }
       else if (act === 'select-form') { state.inputType = button.dataset.formType || ''; state.page='input'; render(); }
       else if (act === 'report-tab') { state.periodTab=button.dataset.tab; render(); }
@@ -2540,6 +2758,11 @@
 
   // Filter multi-select search input
   document.addEventListener('input', (e) => {
+    if (e.target.id === 'outlet-search') {
+      state.outletQuery = e.target.value;
+      if (!e.isComposing) requestOutletPage(0, navigator.onLine && state.outletQuery.trim() ? 250 : 0);
+      return;
+    }
     const form = e.target.closest('form');
     if (form) $('[data-confirm-password]', form)?.setCustomValidity('');
     if (form?.hasAttribute('data-form')) {
@@ -2585,8 +2808,8 @@
       } catch (error) { delete state.photos[key]; if (preview) preview.innerHTML=''; showError(error); }
     }
   });
-  window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
-  window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
+  window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
+  window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
 
   async function init() {
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('./sw.js').catch(() => {});

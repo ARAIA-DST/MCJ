@@ -414,6 +414,8 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; flex-shrink: 0; a
 .ms-item-row.is-checked, .beat-outlet-row.is-selected { background: var(--brand-soft); }
 
 .search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); }
+.outlet-controls .search-row { display: block; }
+.outlet-pagination { display: flex; flex-wrap: wrap; gap: var(--s2); margin-bottom: var(--s3); }
 .filter-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s2); margin-bottom: var(--s3); }
 .outlet-controls .filter-row { margin-block: var(--s3); }
 .filter-chip {
@@ -552,6 +554,7 @@ tbody tr:hover td { background: var(--hover); }
   box-shadow: 0 1px 4px rgb(0 0 0 / 32%);
 }
 .map-pin-inner { transform: rotate(45deg); }
+.map-pin-approximate { border-style: dashed; }
 .pin-green { background: #24654a; }
 .pin-yellow { background: #ffdc47; color: #332800; }
 .pin-blue { background: #315c7b; }
@@ -561,6 +564,22 @@ tbody tr:hover td { background: var(--hover); }
 .map-popup-title { font-weight: 650; font-size: 15px; }
 .map-popup-tags { display: flex; flex-wrap: wrap; gap: var(--s1); margin-bottom: var(--s2); }
 .map-popup-meta, .map-popup-content p { color: var(--muted); margin: var(--s1) 0; }
+.map-count-icon {
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--surface);
+  border-radius: 999px;
+  background: #315c7b;
+  color: #fff;
+  font: 700 13px/1 var(--font);
+  box-shadow: 0 1px 5px rgb(0 0 0 / 30%);
+}
+.map-data-status { margin: 0 0 var(--s2); }
+.map-unlocated { margin-top: var(--s3); }
+.map-unlocated summary, .map-outlet-group summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+.map-outlet-group-list { max-height: 220px; overflow-y: auto; overscroll-behavior: contain; }
+.map-outlet-group-list details { padding: var(--s1); border-bottom: 1px solid var(--line); }
+.map-outlet-group-controls { display: flex; flex-wrap: wrap; gap: var(--s1); margin-top: var(--s2); }
 .leaflet-container .leaflet-control-attribution { background: var(--surface); }
 .leaflet-control-zoom.leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
 
