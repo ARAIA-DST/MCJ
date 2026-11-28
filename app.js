@@ -5,6 +5,7 @@
   const STORE = { token: 'trw_token_v1', user: 'trw_user_v1', openAttendance: 'trw_open_attendance_v1' };
   const DB_NAME = 'trw_field_db_v1';
   const DB_VERSION = 1;
+  const MIN_PASSWORD_LENGTH = 8;
   const QUEUE_MAX_ITEMS = 150;
   const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
   const QUEUEABLE = new Set(['checkin','checkout','saveVisit','uploadEvidence','saveQualification','savePosm','saveEducation','saveSurvey','saveSpgSurvey','saveCompetitor','saveSpgActivation','saveInteraction','saveIssue']);
@@ -197,6 +198,7 @@
     if (typeof fetch === 'function') {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timerId = controller ? setTimeout(function () { controller.abort(); }, timeout) : null;
+      let data = null;
       try {
         const url = endpointWith(query);
         const response = await fetch(url, {
@@ -206,18 +208,16 @@
           signal: controller ? controller.signal : undefined
         });
         const text = await response.text();
-        let data = null;
         try { data = JSON.parse(text); } catch (_) {}
-        if (data && typeof data === 'object') {
-          if (data.ok === false) throw new Error(data.error || 'Permintaan gagal.');
-          return data;
-        }
       } catch (err) {
         if (err && err.name === 'AbortError') throw new Error('API terlalu lama merespons (' + Math.round(timeout / 1000) + ' dtk). Coba lagi.');
-        if (err && /Username atau password salah|Terlalu banyak percobaan|Akun tidak aktif|Permintaan ditolak|Akses tidak diizinkan/i.test(err.message)) throw err;
-        // Other fetch errors fall through to JSONP fallback
+        // Transport failures fall through to the JSONP fallback.
       } finally {
         if (timerId) clearTimeout(timerId);
+      }
+      if (data && typeof data === 'object') {
+        if (data.ok === false) throw new Error(data.error || 'Permintaan gagal.');
+        return data;
       }
     }
 
@@ -439,9 +439,31 @@
     } else if (type === 'checkbox') {
       return '<label class="checkrow field-full"><input type="checkbox" name="' + esc(name) + '" value="yes"' + (options.checked ? ' checked' : '') + '><span><strong>' + esc(label) + '</strong>' + hint + '</span></label>';
     } else {
-      control = '<input name="' + esc(name) + '"' + attrs + ' type="' + esc(type || 'text') + '"' + (options.autocomplete ? ' autocomplete="' + esc(options.autocomplete) + '"' : '') + (options.minLength ? ' minlength="' + esc(options.minLength) + '"' : '') + (options.placeholder ? ' placeholder="' + esc(options.placeholder) + '"' : '') + (options.min !== undefined ? ' min="' + esc(options.min) + '"' : '') + (options.max !== undefined ? ' max="' + esc(options.max) + '"' : '') + (options.step !== undefined ? ' step="' + esc(options.step) + '"' : '') + (options.value !== undefined ? ' value="' + esc(options.value) + '"' : '') + required + '>';
+      const passwordAttrs = type === 'password' ? ' autocapitalize="none" autocorrect="off" spellcheck="false"' : '';
+      const confirmAttr = options.confirmFor ? ' data-confirm-password="' + esc(options.confirmFor) + '"' : '';
+      control = '<input name="' + esc(name) + '"' + attrs + ' type="' + esc(type || 'text') + '"' + passwordAttrs + confirmAttr + (options.autocomplete ? ' autocomplete="' + esc(options.autocomplete) + '"' : '') + (options.minLength ? ' minlength="' + esc(options.minLength) + '"' : '') + (options.placeholder ? ' placeholder="' + esc(options.placeholder) + '"' : '') + (options.min !== undefined ? ' min="' + esc(options.min) + '"' : '') + (options.max !== undefined ? ' max="' + esc(options.max) + '"' : '') + (options.step !== undefined ? ' step="' + esc(options.step) + '"' : '') + (options.value !== undefined ? ' value="' + esc(options.value) + '"' : '') + required + '>';
+      if (type === 'password') {
+        const passwordLabel = options.confirmFor ? 'konfirmasi password' : label.toLowerCase();
+        control = '<div class="password-control">' + control + '<button type="button" data-act="toggle-password" class="btn btn-plain password-toggle" aria-controls="' + esc(id) + '" aria-label="Tampilkan ' + esc(passwordLabel) + '">Tampilkan</button></div>';
+      }
     }
     return '<div class="' + cls + '"><label for="' + esc(id) + '">' + esc(label) + (options.required ? ' <span aria-hidden="true">*</span>' : '') + '</label>' + control + hint + '</div>';
+  }
+
+  function newPasswordFields(name, label) {
+    return field(name, label, 'password', {
+      required: true, minLength: MIN_PASSWORD_LENGTH, autocomplete: 'new-password', hint: 'Minimal ' + MIN_PASSWORD_LENGTH + ' karakter.'
+    }) + field(name + '_confirm', 'Ulangi ' + label.toLowerCase(), 'password', {
+      required: true, autocomplete: 'new-password', confirmFor: name
+    });
+  }
+
+  function validatePasswordConfirmation(form) {
+    const confirmation = $('[data-confirm-password]', form);
+    if (!confirmation) return true;
+    const password = form.elements.namedItem(confirmation.dataset.confirmPassword);
+    confirmation.setCustomValidity(confirmation.value !== password.value ? 'Konfirmasi password tidak sama.' : '');
+    return confirmation.reportValidity();
   }
   
   function multiSelectDropdownHtml(id, name, label, options, config = {}) {
@@ -1507,7 +1529,7 @@
     const role = state.user.role;
     const cards = [];
     if (role !== 'CLIENT') cards.push('<button class="action-tile" data-act="sync"><strong>Sinkronisasi data</strong><small>' + (state.queueCount ? state.queueCount + ' data menunggu' : 'Antrean offline dan status koneksi') + '</small></button>');
-    cards.push('<button class="action-tile" data-act="change-password"><strong>Ganti password</strong><small>Gunakan password unik minimal 8 karakter.</small></button>');
+    cards.push('<button class="action-tile" data-act="change-password"><strong>Ganti password</strong><small>Gunakan password unik minimal ' + MIN_PASSWORD_LENGTH + ' karakter.</small></button>');
     cards.push('<button class="action-tile" data-act="nav" data-page="reports"><strong>Laporan</strong><small>Rekap periode dan unduh ' + (role === 'CLIENT' ? 'Excel' : 'CSV') + '.</small></button>');
     if (['ADMIN','PM','TL'].includes(role)) cards.push('<button class="action-tile" data-act="nav" data-page="beatplan"><strong>Rencana kunjungan</strong><small>Jadwal kunjungan, FM, outlet dan status.</small></button>');
     if (role === 'ADMIN') cards.push('<button class="action-tile" data-act="nav" data-page="users"><strong>Manajemen user</strong><small>Buat akun FM, SPG, TL, PM, Admin, atau Client read-only.</small></button>');
@@ -1519,12 +1541,12 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.8</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.9</p>';
   }
 
   function usersPage() {
     if (state.user.role !== 'ADMIN') return '<div class="card">Akses hanya untuk Admin.</div>';
-    const form = field('user_full_name','Nama lengkap','text',{required:true}) + field('user_username','Username','text',{required:true,placeholder:'Contoh: fm.jakarta01'}) + field('user_role','Role','select',{required:true,options:['FM','SPG','TL','PM','ADMIN','CLIENT']}) + field('user_phone','Nomor telepon','tel',{placeholder:'Opsional'}) + field('user_password','Password awal','password',{required:true,hint:'Minimal 8 karakter. Berikan melalui kanal yang aman.'});
+    const form = field('user_full_name','Nama lengkap','text',{required:true}) + field('user_username','Username','text',{required:true,placeholder:'Contoh: fm.jakarta01'}) + field('user_role','Role','select',{required:true,options:['FM','SPG','TL','PM','ADMIN','CLIENT']}) + field('user_phone','Nomor telepon','tel',{placeholder:'Opsional'}) + newPasswordFields('user_password', 'Password awal');
     const rows = state.users.map((u) => [
       '<strong>' + esc(u.full_name) + '</strong><div class="tiny muted">' + esc(u.username) + '</div><div class="tiny muted">Login terakhir: ' + esc(fmtDateTime(u.last_login)) + '</div>',
       esc(u.role),
@@ -1972,7 +1994,7 @@
     stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null); render(); }
   async function loginSubmit(form) {
     const username = fieldVal(form, 'username');
-    const password = fieldVal(form, 'password');
+    const password = form.elements.namedItem('password').value;
 
     // Login via GET + fetch(credentials:'omit'): fast, no cookies, works everywhere
     const result = await apiGet('login', { username: username, password: password }, { timeout: 15000 });
@@ -2036,8 +2058,17 @@
     if (from > to) throw new Error('Tanggal akhir harus sama dengan atau setelah tanggal mulai.');
     if (!navigator.onLine) throw new Error('Sambungkan ke internet untuk mengunduh laporan.');
     if (!window.TRWClientReport) throw new Error('Pembuat laporan belum dimuat. Muat ulang aplikasi.');
-    const data = await apiGet('exportClientSurvey', { from, to }, { timeout: 45000 });
+    let data;
+    try {
+      data = await apiGet('exportClientSurvey', { from, to }, { timeout: 45000 });
+    } catch (error) {
+      if (/^Permintaan data tidak dikenali\.?$/i.test(error.message)) {
+        throw new Error('Server belum mendukung unduhan Excel. Hubungi admin untuk memperbarui deployment Apps Script.');
+      }
+      throw error;
+    }
     if (state.token !== token) return;
+    if (!Array.isArray(data.visits)) throw new Error('Respons laporan belum lengkap. Coba lagi atau hubungi admin.');
     if (!data.visits.length) throw new Error('Tidak ada kunjungan FM pada rentang tanggal ini.');
     const workbook = await window.TRWClientReport.build(data);
     if (state.token !== token) return;
@@ -2061,7 +2092,8 @@
       else if (type === 'interaction') await submitInteractionForm(form);
       else if (type === 'issue') await submitIssueForm(form);
       else if (type === 'createUser') {
-        await apiPost('createUser',{full_name:fieldVal(form,'user_full_name'),username:fieldVal(form,'user_username'),role:fieldVal(form,'user_role'),phone:fieldVal(form,'user_phone'),password:fieldVal(form,'user_password'),user_id:uid('USR')},{allowQueue:false});
+        if (!validatePasswordConfirmation(form)) return;
+        await apiPost('createUser',{full_name:fieldVal(form,'user_full_name'),username:fieldVal(form,'user_username'),role:fieldVal(form,'user_role'),phone:fieldVal(form,'user_phone'),password:form.elements.namedItem('user_password').value,user_id:uid('USR')},{allowQueue:false});
         form.reset(); await loadUsers(); toast('Akun baru berhasil dibuat. Berikan password awal melalui kanal aman.','ok'); render();
       } else if (type === 'nooOutlet') {
         const attendance = state.openAttendance;
@@ -2218,6 +2250,7 @@
       };
       form.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (!validatePasswordConfirmation(form)) return;
         finish(new FormData(form));
       });
       cancel.addEventListener('click', () => finish(null));
@@ -2232,15 +2265,9 @@
   async function changePasswordPrompt() {
     const result = await showDialog('Ganti password',
       field('current_password', 'Password saat ini', 'password', { required: true, autocomplete: 'current-password' }) +
-      field('new_password', 'Password baru', 'password', { required: true, minLength: 8, autocomplete: 'new-password', hint: 'Minimal 8 karakter.' }) +
-      field('confirm_password', 'Ulangi password baru', 'password', { required: true, autocomplete: 'new-password' }), 'Simpan password');
+      newPasswordFields('new_password', 'Password baru'), 'Simpan password');
     if (!result) return;
-    const next = result.get('new_password');
-    if (next !== result.get('confirm_password')) {
-      toast('Konfirmasi password tidak sama.', 'bad');
-      return;
-    }
-    await apiPost('changePassword', { current_password: result.get('current_password'), new_password: next }, { allowQueue: false });
+    await apiPost('changePassword', { current_password: result.get('current_password'), new_password: result.get('new_password') }, { allowQueue: false });
     toast('Password berhasil diganti.', 'ok');
   }
 
@@ -2270,7 +2297,14 @@
     const button = event.target.closest('[data-act]'); if (!button) return;
     const act = button.dataset.act;
     try {
-      if (act === 'nav') {
+      if (act === 'toggle-password') {
+        const input = document.getElementById(button.getAttribute('aria-controls'));
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        button.textContent = show ? 'Sembunyikan' : 'Tampilkan';
+        button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^\S+/, button.textContent));
+      }
+      else if (act === 'nav') {
         state.page = button.dataset.page || 'home';
         state.drawerOpen = false;
         if (state.page === 'input') state.inputType = '';
@@ -2465,9 +2499,7 @@
         toast('Status akun diperbarui.', 'ok');
       }
       else if (act === 'reset-password') {
-        const result = await showDialog('Reset password', field('reset_password', 'Password baru', 'password', {
-          required: true, minLength: 8, autocomplete: 'new-password', hint: 'Minimal 8 karakter.'
-        }), 'Reset password');
+        const result = await showDialog('Reset password', newPasswordFields('reset_password', 'Password baru'), 'Reset password');
         if (!result) return;
         await apiPost('resetUserPassword', { user_id: button.dataset.id, new_password: result.get('reset_password') }, { allowQueue: false });
         toast('Password direset. Berikan melalui kanal aman.', 'ok');
@@ -2508,8 +2540,9 @@
 
   // Filter multi-select search input
   document.addEventListener('input', (e) => {
-    const form = e.target.closest('form[data-form]');
-    if (form) {
+    const form = e.target.closest('form');
+    if (form) $('[data-confirm-password]', form)?.setCustomValidity('');
+    if (form?.hasAttribute('data-form')) {
       form.dataset.edited = 'true';
       form.querySelector('.form-feedback')?.remove();
       if (form.dataset.form === 'exportClient') {

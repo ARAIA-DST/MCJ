@@ -328,6 +328,8 @@ strong { font-weight: 650; }
 }
 .field input[type="date"] { appearance: none; }
 .field textarea { resize: vertical; min-height: 96px; }
+.password-control { display: grid; grid-template-columns: minmax(0, 1fr) 7.25rem; gap: var(--s1); }
+.password-toggle { padding-inline: var(--s1); font-size: 13px; }
 ::placeholder { color: var(--muted); opacity: 1; }
 .hint, .form-note, .photo-meta { display: block; margin: var(--s1) 0 0; color: var(--muted); }
 .login-card .field + .field, .modal .field + .field { margin-top: var(--s3); }
