@@ -63,6 +63,10 @@
     return 'Belum dinilai';
   }
 
+  function visitStatus(row) {
+    return row.status === 'STORE_CLOSED' ? 'Toko tutup' : row.status;
+  }
+
   function numeric(value) {
     if (typeof value === 'number' && Number.isFinite(value)) return value;
     const raw = String(value ?? '').trim();
@@ -303,10 +307,10 @@
     const noteRow = summary.lastRow.number + 2;
     summary.mergeCells(noteRow, 1, noteRow, 4);
     const note = summary.getCell(noteRow, 1);
-    note.value = 'Tautan foto mengikuti izin berbagi Google Drive. Kolom kosong menandakan jawaban belum tercatat.';
+    note.value = 'Kontak historis memakai Master Outlet atau data prospek bila kontak per kunjungan belum tersimpan. Tautan foto mengikuti izin Google Drive.';
     note.font = { italic: true, color: { argb: colors.muted } };
     note.alignment = { wrapText: true, vertical: 'middle' };
-    summary.getRow(noteRow).height = 24;
+    summary.getRow(noteRow).height = 34;
     summary.mergeCells(noteRow + 1, 1, noteRow + 1, 4);
     const asOf = new Intl.DateTimeFormat('id-ID', {
       dateStyle: 'medium', timeStyle: 'short', timeZone: data.timezone
@@ -314,15 +318,17 @@
     summary.getCell(noteRow + 1, 1).value = 'Data ditarik ' + asOf + ' WIB';
     summary.getCell(noteRow + 1, 1).font = { size: 10, color: { argb: colors.muted } };
 
+    const picColumns = [['Nama Pemilik / PIC Toko', 32], ['Nomor Telepon PIC', 23]];
+    const picCells = (row) => [row.contact_name || null, String(row.contact_phone ?? '') || null];
     reportSheet(workbook, {
       name: '02 Master Outlet', title: 'Master Outlet', subtitle: period + ' · Satu baris per outlet yang dikunjungi',
       freeze: 2,
-      columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 23], ['Area', 22], ['Alamat', 42],
+      columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 23], ['Area', 22], ['Alamat', 42], ...picColumns,
         ['Segmen', 22], ['Tipe outlet', 24], ['Kunjungan', 16, integer], ['Terakhir dikunjungi', 21, dateFormat],
         ['Kualifikasi', 22], ['Alasan kualifikasi', 38], ['Stok TRW', 18], ['Minat beli', 14, integer],
         ['Tanggal survei terakhir', 24, dateFormat]],
       rows: outlets.map(({ id, latest, qualifiedVisit, latestSurvey, count, stock, score }) => [
-        id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address,
+        id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address, ...picCells(latest.outlet),
         qualifiedVisit.segment, qualifiedVisit.qualification.outlet_type || latest.outlet.type, count, excelDate(latest.visit_date),
         qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date)
       ])
@@ -342,9 +348,9 @@
     });
 
     const visitColumns = [['Tanggal kunjungan', 22, dateFormat], ['Nama outlet', 31], ['ID kunjungan', 23],
-      ['ID outlet', 20], ['Kota', 22], ['Area', 22], ['Tipe kunjungan', 20]];
+      ['ID outlet', 20], ['Kota', 22], ['Area', 22], ['Tipe kunjungan', 20], ...picColumns, ['Sumber kontak PIC', 22]];
     const visitCells = (row) => [excelDate(row.visit_date), row.outlet.outlet_name, row.visit_id,
-      row.outlet_id, row.outlet.city, row.outlet.area, row.visit_type];
+      row.outlet_id, row.outlet.city, row.outlet.area, row.visit_type, ...picCells(row), row.contact_source];
     const evidenceColumns = [['Foto depan', 22], ['Foto dalam', 22], ['Foto POSM sebelum', 24], ['Foto POSM sesudah', 24]];
     const evidenceCells = (row) => [row.front, row.inside, row.before, row.after];
     reportSheet(workbook, {
@@ -352,18 +358,18 @@
       freeze: 3,
       columns: [...visitColumns, ['Status kunjungan', 20], ['Kualifikasi', 22], ['Tindakan POSM', 26],
         ['Edukasi diberikan', 19], ...evidenceColumns],
-      rows: visits.map((row) => [...visitCells(row), row.status, row.qualificationStatus, collect(row.posm, 'action'),
+      rows: visits.map((row) => [...visitCells(row), visitStatus(row), row.qualificationStatus, collect(row.posm, 'action'),
         collect(row.education, 'education_done', yesNo), ...evidenceCells(row)])
     });
 
     reportSheet(workbook, {
       name: '05 Prioritas Tindak Lanjut', title: 'Prioritas Tindak Lanjut', subtitle: period + ' · Outlet qualified dengan minat 4–5',
       freeze: 2,
-      columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 22], ['Kualifikasi', 22], ['Minat beli', 16, integer],
+      columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 22], ...picColumns, ['Kualifikasi', 22], ['Minat beli', 16, integer],
         ['Stok TRW', 19], ['SKU pilihan', 36], ['Tindak lanjut yang disarankan', 50], ['Penanggung jawab', 23],
         ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23]],
       rows: priorities.map(({ id, latest, qualifiedVisit, latestSurvey, stock, score, action }) => [
-        id, latest.outlet.outlet_name, latest.outlet.city, qualifiedVisit.qualificationStatus, score, stock,
+        id, latest.outlet.outlet_name, latest.outlet.city, ...picCells(latest.outlet), qualifiedVisit.qualificationStatus, score, stock,
         latestSurvey.survey.preferred_sku, action, null, null, null
       ]),
       empty: 'Belum ada outlet yang memenuhi kriteria prioritas pada periode ini.'
@@ -394,7 +400,7 @@
       rows: surveys.map((row) => {
         const q = row.qualification;
         const s = row.survey;
-        return [...visitCells(row), s.survey_id, row.status, row.segment, q.outlet_type || row.outlet.type,
+        return [...visitCells(row), s.survey_id, visitStatus(row), row.segment, q.outlet_type || row.outlet.type,
           row.qualificationStatus, q.reason, yesNo(q.evidence_ok), numeric(q.active_bays), yesNo(q.brake_steering_stock_confirmed),
           numeric(q.brand_count), numeric(q.sku_count), q.purchase_history_signal, yesNo(q.owner_engagement),
           q.sku_range, q.purchase_frequency, yesNo(q.trw_shelf_presence), q.brake_brands_stocked, q.brand_monthly_volume,

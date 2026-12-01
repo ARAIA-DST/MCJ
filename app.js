@@ -5,6 +5,8 @@
   const STORE = { token: 'trw_token_v1', user: 'trw_user_v1', openAttendance: 'trw_open_attendance_v1' };
   const DB_NAME = 'trw_field_db_v1';
   const DB_VERSION = 1;
+  const ACCOUNT_CACHE_KEYS = new Set(['dashboard','outlets','reports','attendance','fmRoute','openAttendance','users','beatPlan']);
+  const NAV_PAGES = new Set(['home','outlets','reports','visitReview','more','users','beatplan','createOutlet']);
   const MIN_PASSWORD_LENGTH = 8;
   const OUTLET_PAGE_SIZE = 100;
   const BEAT_PAGE_SIZE = 50;
@@ -29,7 +31,7 @@
     fmRoute: null,
     issues: [],
     attendance: null,
-    openAttendance: readJson(localStorage.getItem(STORE.openAttendance), null),
+    openAttendance: null,
     photos: {},
     signatureData: '',
     signatureDrawn: false,
@@ -44,6 +46,7 @@
     outletFilter: 'all',
     outletBrowse: null,
     reportTab: 'visits',
+    visitReview: { filters: {}, offset: 0, data: null, loading: false, error: '' },
     periodTab: 'daily',
     clientExportRange: null,
     clientExporting: false,
@@ -158,11 +161,27 @@
   async function queueAll() { return (await dbRequest('queue', 'readonly', (store) => store.getAll())).sort((a,b) => String(a.created_at).localeCompare(String(b.created_at)) || Number(a.sequence || 0) - Number(b.sequence || 0)); }
   async function queuePut(item) { await dbRequest('queue', 'readwrite', (store) => store.put(item)); await updateQueueState(); }
   async function queueDelete(requestId) { await dbRequest('queue', 'readwrite', (store) => store.delete(requestId)); await updateQueueState(); }
-  async function metaPut(key, value) { await dbRequest('meta', 'readwrite', (store) => store.put({ key, value })); }
-  async function metaGet(key) { const record = await dbRequest('meta', 'readonly', (store) => store.get(key)); return record ? record.value : null; }
-  async function metaDelete(key) { await dbRequest('meta', 'readwrite', (store) => store.delete(key)); }
+  function accountCacheKey(key) {
+    if (!ACCOUNT_CACHE_KEYS.has(key)) return key;
+    if (!state.user) return '';
+    return key + ':' + state.user.user_id + ':' + state.user.role;
+  }
+  async function metaPut(key, value) {
+    const scoped = accountCacheKey(key);
+    if (scoped) await dbRequest('meta', 'readwrite', (store) => store.put({ key: scoped, value }));
+  }
+  async function metaGet(key) {
+    const scoped = accountCacheKey(key);
+    if (!scoped) return null;
+    const record = await dbRequest('meta', 'readonly', (store) => store.get(scoped));
+    return record ? record.value : null;
+  }
+  async function metaDelete(key) {
+    const scoped = accountCacheKey(key);
+    if (scoped) await dbRequest('meta', 'readwrite', (store) => store.delete(scoped));
+  }
   async function updateQueueState() {
-    try { const items = await queueAll(); state.queueCount = items.length; state.queueBytes = items.reduce((n, item) => n + Number(item.bytes || 0), 0); }
+    try { const items = (await queueAll()).filter((item) => item.owner_user_id === state.user?.user_id); state.queueCount = items.length; state.queueBytes = items.reduce((n, item) => n + Number(item.bytes || 0), 0); }
     catch (_) { state.queueCount = 0; state.queueBytes = 0; }
     updateNetworkBadge();
   }
@@ -197,7 +216,8 @@
     options = options || {};
     if (!hasAPI()) throw new Error('URL Apps Script belum dipasang. Isi frontend/config.js dengan URL /exec hasil deployment.');
     const timeout = Number(options.timeout) || 25000;
-    const query = Object.assign({}, params, { action: action, token: state.token, _: Date.now() });
+    const query = Object.assign({}, params, { action: action, _: Date.now() });
+    if (action !== 'health' && action !== 'bridgeStatus' && state.token) query.token = state.token;
 
     // Channel 1: fetch with credentials:'omit' (clean, anonymous, no Google multi-account cookie redirect)
     if (typeof fetch === 'function') {
@@ -209,6 +229,7 @@
         const response = await fetch(url, {
           method: 'GET',
           credentials: 'omit',
+          cache: 'no-store',
           redirect: 'follow',
           signal: controller ? controller.signal : undefined
         });
@@ -357,7 +378,8 @@
     const total = items.reduce((sum, item) => sum + Number(item.bytes || 0), 0);
     if (items.length >= QUEUE_MAX_ITEMS || total + size > QUEUE_MAX_BYTES) throw new Error('Antrean offline hampir penuh. Sambungkan internet dan sinkronkan data dahulu.');
     const existing = items.find((item) => item.request_id === payload.request_id);
-    if (!existing) await queuePut({ request_id: payload.request_id, action: payload.action, payload: payload, owner_user_id: state.user && state.user.user_id, created_at: new Date().toISOString(), sequence: items.reduce((max, item) => Math.max(max, Number(item.sequence) || 0), 0) + 1, bytes: size });
+    const { token: _token, ...pendingPayload } = payload;
+    if (!existing) await queuePut({ request_id: payload.request_id, action: payload.action, payload: pendingPayload, owner_user_id: state.user && state.user.user_id, created_at: new Date().toISOString(), sequence: items.reduce((max, item) => Math.max(max, Number(item.sequence) || 0), 0) + 1, bytes: size });
     toast('Tersimpan di perangkat. Data akan dikirim saat online.', 'ok');
     return { ok: true, queued: true, request_id: payload.request_id, message: 'Menunggu sinkronisasi.' };
   }
@@ -367,18 +389,22 @@
     if (!state.token || !state.user) { toast('Login kembali sebelum sinkronisasi.'); return; }
     state.syncing = true; render();
     try {
-      const items = await queueAll();
-      if (!items.length) { toast('Tidak ada antrean. Semua data sudah tersinkron.', 'ok'); return; }
+      const token = state.token;
+      const account = state.user.user_id;
+      const items = (await queueAll()).filter((item) => item.owner_user_id === account);
+      if (!items.length) { toast('Tidak ada antrean untuk akun ini.', 'ok'); return; }
       let sent = 0;
       for (const item of items) {
-        if (item.owner_user_id && item.owner_user_id !== state.user.user_id) throw new Error('Antrean berasal dari akun lain. Login menggunakan akun asal agar data tidak tercampur.');
-        const payload = Object.assign({}, item.payload, { token: state.token });
+        if (state.token !== token) return;
+        const payload = Object.assign({}, item.payload, { token });
         const result = await bridgePost(payload);
         if (!result || result.ok === false) throw new Error(result && result.error ? result.error : 'Sinkronisasi ditolak server.');
         await queueDelete(item.request_id); sent++;
       }
-      toast(sent + ' data berhasil disinkronkan.', 'ok');
-      await refreshAll(false);
+      if (state.token === token) {
+        toast(sent + ' data berhasil disinkronkan.', 'ok');
+        await refreshAll(false);
+      }
     } catch (error) { showError(error); }
     finally { state.syncing = false; render(); }
   }
@@ -410,7 +436,7 @@
       document.body.appendChild(input); input.click();
     });
   }
-  function compressPhoto(file) {
+  function compressPhoto(file, byteLimit = 640000) {
     return new Promise((resolve, reject) => {
       if (!file || !/^image\//i.test(file.type)) { reject(new Error('File bukan gambar.')); return; }
       const objectUrl = URL.createObjectURL(file); const img = new Image();
@@ -420,8 +446,15 @@
           let canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale));
           let ctx = canvas.getContext('2d', { alpha: false }); ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           let dataUrl = canvas.toDataURL('image/jpeg', 0.68);
-          if (dataUrl.length * 0.75 > 600000) { max = 1024; scale = Math.min(1, max / Math.max(img.width, img.height)); canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale)); ctx = canvas.getContext('2d', { alpha: false }); ctx.drawImage(img, 0, 0, canvas.width, canvas.height); dataUrl = canvas.toDataURL('image/jpeg', 0.56); }
-          if (dataUrl.length * 0.75 > 640000) throw new Error('Ukuran foto masih terlalu besar. Coba foto ulang dengan pencahayaan lebih baik.');
+          if (dataUrl.length * 0.75 > Math.min(600000, byteLimit)) { max = 1024; scale = Math.min(1, max / Math.max(img.width, img.height)); canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale)); ctx = canvas.getContext('2d', { alpha: false }); ctx.drawImage(img, 0, 0, canvas.width, canvas.height); dataUrl = canvas.toDataURL('image/jpeg', 0.56); }
+          if (dataUrl.length * 0.75 > byteLimit) {
+            scale = Math.min(1, 800 / Math.max(img.width, img.height));
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            dataUrl = canvas.toDataURL('image/jpeg', 0.45);
+          }
+          if (dataUrl.length * 0.75 > byteLimit) throw new Error('Ukuran foto masih terlalu besar. Coba foto ulang dengan pencahayaan lebih baik.');
           resolve({ dataUrl: dataUrl, mimeType: 'image/jpeg', capturedAt: new Date().toISOString(), fileName: file.name || 'field-photo.jpg' });
         } catch (error) { reject(error); }
         finally { URL.revokeObjectURL(objectUrl); }
@@ -508,7 +541,6 @@
       '<button type="button" class="ms-trigger" id="trigger-' + esc(id) + '" data-act="toggle-ms" data-target="' + esc(id) + '" aria-expanded="false" aria-controls="menu-' + esc(id) + '" aria-labelledby="title-' + esc(id) + ' label-' + esc(id) + '">' +
         '<span class="ms-trigger-text is-empty" id="label-' + esc(id) + '">' + placeholder + '</span>' +
         '<span class="ms-trigger-badge" id="badge-' + esc(id) + '" style="display:none;">0</span>' +
-        '<span class="ms-arrow" aria-hidden="true"></span>' +
       '</button>' +
       '<div class="ms-menu" id="menu-' + esc(id) + '" style="display:none;">' +
         (hasSearch ? '<input type="search" class="ms-search-input" id="search-' + esc(id) + '" placeholder="Cari opsi" aria-label="Cari opsi" data-ms-search="' + esc(id) + '">' : '') +
@@ -575,27 +607,21 @@
   function syncBanner() {
     return '<div id="sync-banner" class="sync-banner ' + (state.queueCount ? '' : 'hidden') + '"><div><strong id="sync-count">' + state.queueCount + ' kiriman menunggu sinkronisasi</strong><span class="muted">Data tetap tersimpan di perangkat hingga terkirim.</span></div><button class="btn btn-small btn-primary" data-act="sync" ' + (state.online ? '' : 'disabled') + '>' + (state.syncing ? 'Menyinkronkan…' : 'Sinkronkan') + '</button></div>';
   }
-  function navIcon(page) {
-    const icons = {
-      home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7"/><path d="M5 9.5V21h14V9.5M9 21v-7h6v7"/></svg>',
-      outlets: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18l-1.4-6H4.4L3 10Z"/><path d="M5 10v10h14V10M9 20v-6h6v6"/><path d="M3 10a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/></svg>',
-      input: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h-3a2 2 0 0 0-2 2v14h18V6a2 2 0 0 0-2-2h-3"/><rect x="8" y="2" width="8" height="5" rx="1.5"/><path d="M8 12h8M8 16h5"/></svg>',
-      reports: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
-      beatplan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01"/></svg>',
-      users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
-      createOutlet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>',
-      more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>'
-    };
-    return icons[page] || icons.more;
+  function safeExternalUrl(value) {
+    if (!value) return '';
+    try {
+      const url = new URL(String(value));
+      return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+    } catch (_) { return ''; }
   }
+
   function navButton(page, label) {
-    const active = state.page === page || (page === 'home' && ['input', 'nooForm'].includes(state.page)) || (page === 'more' && ['more','users','beatplan','createOutlet'].includes(state.page));
-    return '<button class="nav-btn ' + (active ? 'active' : '') + '" data-act="nav" data-page="' + page + '" aria-current="' + (active ? 'page' : 'false') + '"><span class="nav-icon" aria-hidden="true">' + navIcon(page) + '</span><span class="nav-label">' + esc(label) + '</span></button>';
+    const active = state.page === page || (page === 'reports' && state.page === 'visitReview') || (page === 'home' && ['input', 'nooForm'].includes(state.page)) || (page === 'more' && ['more','users','beatplan','createOutlet'].includes(state.page));
+    return '<button class="nav-btn ' + (active ? 'active' : '') + '" data-act="nav" data-page="' + page + '" aria-current="' + (active ? 'page' : 'false') + '"><span class="nav-label">' + esc(label) + '</span></button>';
   }
-  function sidebarLink(page, label, iconKey, matchPages) {
+  function sidebarLink(page, label, matchPages) {
     const active = (matchPages || [page]).includes(state.page);
     return '<button class="sidebar-link ' + (active ? 'active' : '') + '" data-act="nav" data-page="' + page + '" title="' + esc(label) + '" aria-label="' + esc(label) + '" aria-current="' + (active ? 'page' : 'false') + '">' +
-      '<span class="nav-icon" aria-hidden="true">' + navIcon(iconKey || page) + '</span>' +
       '<span class="sidebar-link-text">' + esc(label) + '</span>' +
     '</button>';
   }
@@ -614,44 +640,39 @@
     const role = user.role || '';
     const navigation = navButton('home','Beranda') + navButton('outlets','Outlet') + navButton('reports','Laporan') + navButton('more','Menu');
     const shellClasses = 'app-shell' + (state.sidebarCollapsed ? ' sidebar-collapsed' : '');
-    const initial = esc((user.full_name || user.username || 'U').trim().charAt(0).toUpperCase());
 
     let sidebarNav =
-      sidebarLink('home', 'Beranda', 'home', ['home', 'nooForm', 'input']) +
-      sidebarLink('outlets', 'Outlet & Prospect', 'outlets') +
-      sidebarLink('reports', 'Laporan & Evidence', 'reports');
+      sidebarLink('home', 'Beranda', ['home', 'nooForm', 'input']) +
+      sidebarLink('outlets', 'Outlet & Prospect') +
+      sidebarLink('reports', 'Laporan & Evidence', ['reports', 'visitReview']);
 
     if (['ADMIN', 'PM', 'TL'].includes(role)) {
       sidebarNav += '<div class="sidebar-section-label">Operasional</div>' +
-        sidebarLink('beatplan', 'Rencana Kunjungan', 'beatplan') +
-        sidebarLink('createOutlet', 'Tambah Outlet', 'createOutlet');
+        sidebarLink('beatplan', 'Rencana Kunjungan') +
+        sidebarLink('createOutlet', 'Tambah Outlet');
     }
     if (role === 'ADMIN') {
-      sidebarNav += sidebarLink('users', 'Manajemen User', 'users');
+      sidebarNav += sidebarLink('users', 'Manajemen User');
     }
-    sidebarNav += sidebarLink('more', 'Pengaturan & Alat', 'more');
-
-    const collapseIcon = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>';
-    const hamburgerIcon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>';
-    const logoutIcon = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+    sidebarNav += sidebarLink('more', 'Pengaturan & Alat');
 
     const sidebarHtml = '<aside id="navigation-panel" class="app-sidebar" aria-label="Menu navigasi">' +
       '<div class="sidebar-header">' +
         '<div class="sidebar-brand"><img src="icons/trw-logo.png" alt="TRW Logo" class="brand-logo-mini"><div class="sidebar-brand-text"><strong>TRW Field</strong><small>Direct-to-Retailer</small></div></div>' +
-        '<button type="button" class="sidebar-toggle-btn icon-btn" data-act="toggle-sidebar" aria-label="Ciutkan navigasi" aria-expanded="true" aria-controls="sidebar-nav">' + collapseIcon + '</button>' +
+        '<button type="button" class="sidebar-toggle-btn btn btn-plain btn-small" data-act="toggle-sidebar" aria-expanded="true" aria-controls="sidebar-nav">Ciutkan</button>' +
         '<button type="button" class="drawer-close btn btn-plain" data-act="close-drawer">Tutup</button>' +
       '</div>' +
       '<nav id="sidebar-nav" class="sidebar-nav" aria-label="Navigasi utama">' + sidebarNav + '</nav>' +
       '<div class="sidebar-footer">' +
-        '<div class="sidebar-user"><div class="avatar">' + initial + '</div><div class="sidebar-user-meta"><strong>' + esc(user.full_name || user.username || 'User') + '</strong><small>' + esc(roleName(role)) + '</small></div></div>' +
-        '<button type="button" class="sidebar-link" data-act="logout" title="Keluar dari aplikasi" aria-label="Keluar dari aplikasi"><span class="nav-icon" aria-hidden="true">' + logoutIcon + '</span><span class="sidebar-logout-label">Keluar</span></button>' +
+        '<div class="sidebar-user"><div class="sidebar-user-meta"><strong>' + esc(user.full_name || user.username || 'User') + '</strong><small>' + esc(roleName(role)) + '</small></div></div>' +
+        '<button type="button" class="sidebar-link" data-act="logout" title="Keluar dari aplikasi" aria-label="Keluar dari aplikasi"><span class="sidebar-logout-label">Keluar</span></button>' +
       '</div>' +
     '</aside>';
 
     const topbarHtml = '<header class="topbar">' +
       '<div class="topbar-inner">' +
         '<div class="topbar-left">' +
-          '<button type="button" class="hamburger-btn icon-btn" data-act="toggle-drawer" aria-label="Buka menu navigasi" aria-expanded="false" aria-controls="navigation-panel">' + hamburgerIcon + '</button>' +
+          '<button type="button" class="hamburger-btn btn btn-plain btn-small" data-act="toggle-drawer" aria-label="Buka menu navigasi" aria-expanded="false" aria-controls="navigation-panel">Menu</button>' +
           '<div class="brand-mini"><img src="icons/trw-logo.png" alt="TRW" class="brand-logo-mini"><strong>TRW Field</strong></div>' +
           '<span class="desktop-context">' + esc(roleName(role)) + '</span>' +
         '</div>' +
@@ -683,6 +704,7 @@
     $('.hamburger-btn', shell).setAttribute('aria-expanded', String(drawerOpen));
     const sidebarToggle = $('.sidebar-toggle-btn', shell);
     const sidebarLabel = state.sidebarCollapsed ? 'Perluas navigasi' : 'Ciutkan navigasi';
+    sidebarToggle.textContent = state.sidebarCollapsed ? 'Perluas' : 'Ciutkan';
     sidebarToggle.title = sidebarLabel;
     sidebarToggle.setAttribute('aria-label', sidebarLabel);
     sidebarToggle.setAttribute('aria-expanded', String(!state.sidebarCollapsed));
@@ -718,6 +740,7 @@
       case 'outlets': page = outletsPage(); break;
       case 'input': page = inputPage(); break;
       case 'reports': page = reportsPage(); break;
+      case 'visitReview': page = visitReviewPage(); break;
       case 'users': page = usersPage(); break;
       case 'beatplan': page = beatPlanPage(); break;
       case 'createOutlet': page = createOutletPage(); break;
@@ -786,6 +809,12 @@
     };
 
     const bind = () => {
+      const storeStatus = fieldVal(f, 'store_status');
+      for (const branch of f.querySelectorAll('[data-visit-branch]')) {
+        const show = branch.dataset.visitBranch === 'status-selected' ? Boolean(storeStatus) : storeStatus === 'OPEN';
+        branch.hidden = !show;
+        branch.disabled = !show;
+      }
       updateMsLabels();
       const checkedBrands = Array.from(f.querySelectorAll('input[name="stocked_brand"]:checked')).map((c) => c.value);
       const brandVolMap = [
@@ -840,11 +869,10 @@
         }
       }
       if (e.target && e.target.name === 'stocked_brand') {
-        if (e.target.value === 'Belum diketahui' && e.target.checked) {
-          f.querySelectorAll('input[name="stocked_brand"]').forEach((c) => { if (c.value !== 'Belum diketahui') c.checked = false; });
-        } else if (e.target.value !== 'Belum diketahui' && e.target.checked) {
-          f.querySelectorAll('input[name="stocked_brand"]').forEach((c) => { if (c.value === 'Belum diketahui') c.checked = false; });
-        }
+        const exclusive = ['Belum diketahui', 'Tidak ada stok aktif'];
+        if (e.target.checked) f.querySelectorAll('input[name="stocked_brand"]').forEach((c) => {
+          if (c !== e.target && (exclusive.includes(e.target.value) || exclusive.includes(c.value))) c.checked = false;
+        });
       }
       if (e.target && e.target.name === 'sku_range_item') {
         if (e.target.value === 'Tidak Pernah Menjual' && e.target.checked) {
@@ -934,7 +962,7 @@
     if (!mapDirectory.items) {
       for (const visit of state.reports?.visits || []) {
         const id = String(visit.outlet_id || '');
-        if (id && !recentVisits.has(id)) recentVisits.set(id, visit);
+        if (id && visit.status !== 'STORE_CLOSED' && !recentVisits.has(id)) recentVisits.set(id, visit);
       }
     }
     return (mapDirectory.items || state.outletList).map((outlet) => {
@@ -1019,11 +1047,11 @@
     const markers = Array.from(byCoordinates.values(), (group) => {
       const point = group[0];
       bounds.push(point.coords);
-      const kind = point.qualified ? ['green','Q'] : point.visit ? ['yellow','S'] : point.prospect ? ['blue','P'] : ['gray','O'];
+      const kind = point.qualified ? ['green','Qualified'] : point.visit ? ['yellow','Survey'] : point.prospect ? ['blue','Prospect'] : ['gray','Outlet'];
       const icon = group.length > 1 ? mapCountIcon(group.length) : L.divIcon({
         className: 'map-custom-marker',
-        html: '<div class="map-pin pin-' + kind[0] + (point.approximate ? ' map-pin-approximate' : '') + '"><div class="map-pin-inner">' + kind[1] + '</div></div>',
-        iconSize: [30, 30], iconAnchor: [15, 30], popupAnchor: [0, -28]
+        html: '<span class="map-text-label pin-' + kind[0] + (point.approximate ? ' map-label-approximate' : '') + '">' + kind[1] + '</span>',
+        iconSize: [70, 24], iconAnchor: [35, 24], popupAnchor: [0, -24]
       });
       const title = group.length > 1 ? fmtNum(group.length) + ' outlet di lokasi ini' : point.outlet.outlet_name || 'Outlet';
       const marker = L.marker(point.coords, { icon, title, alt: title });
@@ -1099,8 +1127,17 @@
     }
     if (!container || typeof L === 'undefined') return;
 
-    const map = L.map(container, { scrollWheelZoom: false, zoomAnimation: false }).setView([-6.2088, 106.8456], 11);
+    const map = L.map(container, { scrollWheelZoom: false, zoomAnimation: false, zoomControl: false, fadeAnimation: !matchMedia('(prefers-reduced-motion: reduce)').matches }).setView([-6.2088, 106.8456], 11);
+    L.control.zoom({ zoomInText: 'Perbesar', zoomOutText: 'Perkecil', zoomInTitle: 'Perbesar peta', zoomOutTitle: 'Perkecil peta' }).addTo(map);
     currentLeafletMap = map;
+    map.attributionControl.setPrefix('Leaflet');
+    map.on('popupopen', (event) => {
+      const close = event.popup.getElement()?.querySelector('.leaflet-popup-close-button');
+      if (close) {
+        close.textContent = 'Tutup';
+        close.setAttribute('aria-label', 'Tutup detail peta');
+      }
+    });
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       referrerPolicy: 'strict-origin-when-cross-origin',
@@ -1125,14 +1162,14 @@
         if (!lat || !lng || isNaN(lat) || isNaN(lng)) return;
 
         const isCheckedIn = fm.status === 'CHECKED_IN';
-        const initial = (fm.full_name || fm.username || 'FM').trim().charAt(0).toUpperCase();
+        const label = fm.full_name || fm.username || 'Petugas FM';
 
         const fmIcon = L.divIcon({
           className: 'map-custom-marker',
-          html: '<div class="fm-marker-avatar">' + esc(initial) + '</div>',
-          iconSize: [34, 34],
-          iconAnchor: [17, 34],
-          popupAnchor: [0, -32]
+          html: '<span class="map-text-label map-fm-label">' + esc(label) + '</span>',
+          iconSize: [96, 24],
+          iconAnchor: [48, 24],
+          popupAnchor: [0, -24]
         });
 
         const statusTag = isCheckedIn ? '<span class="map-popup-tag green">SEDANG KUNJUNGAN</span>' : '<span class="map-popup-tag live">ONLINE / DI JALAN</span>';
@@ -1188,6 +1225,7 @@
       '<div class="report-row"><strong>Batas laporan 20.00 WIB</strong><p>Pastikan laporan tersinkron sebelum batas waktu harian.</p></div></section>';
     return pageHead('Halo, ' + (state.user.full_name || state.user.username).split(' ')[0], fmtDate(new Date().toISOString())) +
       '<div class="home-layout"><div class="home-side">' + attendance + quick + '</div><div class="home-main">' + kpis +
+      (state.user.role === 'ADMIN' ? visitReviewDashboardCard() : '') +
       mapCardHtml('dashboard-map') + '</div><div class="home-standards">' + notes + '</div></div>';
   }
 
@@ -1250,7 +1288,7 @@
           (address ? '<p class="fm-route-address">' + esc(address) + '</p>' : '<p class="fm-route-address">Alamat belum tersedia</p>') +
           (tags ? '<div class="fm-outlet-chips">' + tags + '</div>' : '') +
           (item.notes ? '<p class="fm-route-notes">' + esc(item.notes) + '</p>' : '') + action +
-          (item.maps_link ? '<a class="fm-map-link" href="' + esc(item.maps_link) + '" target="_blank" rel="noopener">Buka peta outlet</a>' : '') +
+          (safeExternalUrl(item.maps_link) ? '<a class="fm-map-link" href="' + esc(safeExternalUrl(item.maps_link)) + '" target="_blank" rel="noopener">Buka peta outlet</a>' : '') +
           '</div></article>';
       }).join('') + '</div>';
     }
@@ -1276,6 +1314,7 @@
     const scorecard = [
       ['Database prospect', m.prospectCount, targets.prospects, 'Basis outlet yang dihimpun'],
       ['Outlet unik dikunjungi', m.uniqueVisited, targets.uniqueOutlets, 'Cakupan outlet yang sudah dikunjungi'],
+      ['Outlet qualified', m.qualifiedUnique, null, 'Outlet yang memenuhi kriteria kualifikasi'],
       ['FM visits', m.fmVisits, targets.fmVisits, 'Total kunjungan lapangan'],
       ['SPG activation days', m.spgDays, targets.spgDays, 'Hari aktivasi SPG'],
       ['End-user interactions', m.interactions, targets.interactions, 'Interaksi konsumen tercatat']
@@ -1285,7 +1324,8 @@
       const goal = Number(target || 0);
       const progress = goal > 0 ? Math.round(value / goal * 100) : null;
       const width = progress === null ? 0 : Math.min(100, Math.max(0, progress));
-      return '<div class="client-score-row"><div class="client-score-main"><div><strong>' + esc(label) + '</strong><small>' + esc(note) + '</small></div><div class="client-score-numbers"><strong>' + fmtNum(value) + '</strong><span> / ' + fmtNum(goal) + '</span></div></div><div class="client-score-track"><span style="width:' + width + '%"></span></div><div class="client-score-meta"><span>' + (progress === null ? 'Target belum dikonfigurasi' : progress + '% dari target') + '</span><span>' + (progress === null ? '—' : (value >= goal ? 'Target tercapai' : 'Dalam progress')) + '</span></div></div>';
+      const progressHtml = progress === null ? '' : '<div class="client-score-track"><span style="width:' + width + '%"></span></div><div class="client-score-meta"><span>' + progress + '% dari target</span><span>' + (value >= goal ? 'Target tercapai' : 'Dalam progress') + '</span></div>';
+      return '<div class="client-score-row"><div class="client-score-main"><div><strong>' + esc(label) + '</strong><small>' + esc(note) + '</small></div><div class="client-score-numbers"><strong>' + fmtNum(value) + '</strong>' + (goal ? '<span> / ' + fmtNum(goal) + '</span>' : '') + '</div></div>' + progressHtml + '</div>';
     }).join('') : '<div class="client-data-state"><strong>Ringkasan belum tersedia</strong><p>Data KPI akan tampil setelah dashboard berhasil dimuat.</p></div>';
 
     const visits = ((state.reports && state.reports.visits) || []).slice(0, 5);
@@ -1293,8 +1333,9 @@
       const when = row.visit_date || row.work_date || row.date || row.created_at || row.checkin_at;
       const outlet = outletName(row.outlet_id) || row.outlet_name || row.outlet_id || 'Outlet';
       const person = row.user_name || userName(row.user_id) || 'Tim lapangan';
-      const status = row.status || 'Tercatat';
-      return '<div class="client-activity-row"><div class="client-activity-copy"><strong>' + esc(outlet) + '</strong><small>' + esc(person) + ' · ' + esc(fmtDateTime(when)) + '</small></div><span class="client-activity-status">' + esc(status) + '</span></div>';
+      const status = row.status === 'STORE_CLOSED' ? 'Toko tutup' : (row.status || 'Tercatat');
+      return '<div class="client-activity-row"><div class="client-activity-copy"><strong>' + esc(outlet) + '</strong><small>' + esc(person) + ' · ' + esc(fmtDateTime(when)) + '</small>' +
+        '<span class="client-activity-status">' + esc(status) + '</span></div>' + visitDetailButton(row.visit_id) + '</div>';
     }).join('') : '<div class="client-data-state"><strong>Belum ada aktivitas untuk ditampilkan</strong><p>Aktivitas kunjungan terbaru akan muncul di bagian ini setelah tersimpan.</p></div>';
 
     const issuePanel = ready
@@ -1306,9 +1347,10 @@
       '<div class="client-dashboard-grid">' +
         '<section class="card client-scorecard"><h2>Pencapaian terhadap target</h2>' + scorecardHtml + '</section>' +
         '<aside class="client-side-column"><section class="card client-health-card"><h2>Tindak lanjut</h2>' + issuePanel +
-        '<button class="btn btn-plain" data-act="nav" data-page="reports">Buka laporan program</button></section>' +
+        '<div class="row"><button class="btn btn-plain" data-act="nav" data-page="reports">Buka laporan program</button>' +
+        visitReviewLink('followup', 'Lihat prioritas sales') + '</div></section>' +
         '<section class="card client-activity-card"><h2>Aktivitas terbaru</h2>' + activityHtml +
-        '<button class="link-btn" data-act="nav" data-page="reports">Lihat seluruh aktivitas</button></section></aside>' +
+        visitReviewLink() + '</section></aside>' +
       '</div>' + mapCardHtml('dashboard-map-client') +
       '<div class="row client-detail-actions"><button class="btn btn-plain" data-act="nav" data-page="outlets">Lihat outlet</button><button class="btn btn-plain" data-act="nav" data-page="reports">Lihat laporan & evidence</button></div>';
   }
@@ -1395,7 +1437,8 @@
     const isFM = state.user.role === 'FM';
     const fmCanSelect = isFM && state.openAttendance && String(state.openAttendance.outlet_id || '') === String(o.outlet_id);
     const actions = state.user.role === 'CLIENT' ? '<span class="tag gray">View only</span>' : isFM ? (fmCanSelect ? '<button class="btn btn-small btn-primary" data-act="choose-outlet" data-id="' + esc(o.outlet_id) + '">Buka input</button>' : '<span class="tag gray">Lihat Rencana Kunjungan</span>') : '<button class="btn btn-small btn-primary" data-act="choose-outlet" data-id="' + esc(o.outlet_id) + '">Pilih outlet</button>';
-    const mapAction = o.maps_link ? '<a class="maps-link" href="' + esc(o.maps_link) + '" target="_blank" rel="noopener">Buka Maps</a>' : '';
+    const link = safeExternalUrl(o.maps_link);
+    const mapAction = link ? '<a class="maps-link" href="' + esc(link) + '" target="_blank" rel="noopener">Buka Maps</a>' : '';
     return '<div class="outlet-item"><div class="outlet-info"><strong>' + esc(o.outlet_name) + '</strong><p>' + esc(o.city || 'Area belum diisi') + (o.area ? ' · ' + esc(o.area) : '') + '</p><p>' + esc(segment) + ' · ' + esc(o.priority || 'Tanpa prioritas') + '</p><div class="outlet-tags">' + status + (o.is_prospect ? '<span class="tag gray">BELUM VERIFIKASI FISIK</span>' : '') + '</div>' + (o.address ? '<p class="outlet-address">' + esc(o.address) + '</p>' : '') + '</div><div class="outlet-actions">' + actions + mapAction + '</div></div>';
   }
 
@@ -1406,7 +1449,7 @@
     if (state.inputType === 'visit') return visitFormPage();
     if (state.inputType === 'activation') return activationFormPage();
     if (state.inputType === 'interaction') return interactionFormPage();
-    if (state.inputType === 'issue') return issueFormPage();
+    if (state.inputType === 'issue' && state.user.role !== 'FM') return issueFormPage();
     const isSpg = state.user.role === 'SPG';
     const tiles = isSpg ? [
       ['activation','SPG Activation','Aktivasi produk dan edukasi di outlet qualified.'],
@@ -1415,7 +1458,7 @@
     ] : [
       ['visit','FM Visit + Qualification','Kunjungan, klasifikasi outlet, POSM, edukasi dan TRW survey dalam satu alur.'],
       ['issue','Catat kendala','Issue lapangan, tindakan, PIC dan deadline.']
-    ];
+    ].filter(([key]) => state.user.role !== 'FM' || key !== 'issue');
     return pageHead('Pilih jenis laporan','Form dibuat berurutan agar tidak perlu mengisi data yang sama berulang kali.') + '<div class="card"><div class="notice ' + (state.openAttendance ? 'success' : 'warning') + '">' + (state.openAttendance ? '<strong>Check In aktif.</strong> Anda dapat melanjutkan laporan lapangan.' : '<strong>Anda belum Check In.</strong> Check In dengan foto dan GPS harus dilakukan sebelum menyimpan laporan.') + '</div><div class="action-grid">' + tiles.map(([key,title,desc]) => '<button class="action-tile" data-act="select-form" data-form-type="' + key + '"><strong>' + esc(title) + '</strong><small>' + esc(desc) + '</small></button>').join('') + '</div></div>' + (state.selectedOutlet ? '<div class="card"><div class="eyebrow">Outlet terpilih</div><h3>' + esc(state.selectedOutlet.outlet_name) + '</h3><p class="muted small">' + esc(state.selectedOutlet.city || '') + ' · ' + esc(state.selectedOutlet.outlet_id) + '</p><button class="btn btn-small btn-plain" data-act="clear-outlet">Ganti outlet</button></div>' : '<div class="card"><h3>Belum memilih outlet</h3><p class="muted small">Pilih outlet melalui menu Outlet sebelum membuka laporan kunjungan/aktivasi.</p><button class="btn btn-primary" data-act="nav" data-page="outlets">Cari outlet</button></div>');
   }
   function selectedOutletBlock() {
@@ -1426,14 +1469,19 @@
     if (!state.selectedOutlet) return pageHead('Kunjungan outlet','Pilih outlet terlebih dahulu.') + selectedOutletBlock();
     if (state.user.role === 'SPG') return pageHead('Form FM Visit','Modul ini hanya untuk FM, TL, PM, atau Admin.') + '<div class="card">Silakan pilih modul SPG Activation atau Interaction.</div>';
     
-    // Section 1: Data Kunjungan (1.1 s/d 1.7)
+    // The first four fields apply to every visit.
     const visitSection = field('visit_type','1.1 Tipe Kunjungan','select',{required:true,blank:'Pilih tipe kunjungan',options:['Existing','New Prospect']}) +
       photoField('outlet','1.2 Foto Tampak Depan Toko','Wajib untuk bukti fisik dan seleksi toko.',true) +
       photoField('outlet_inside','1.3 Foto Tampak Dalam Toko','Wajib untuk melihat display dan stok toko.',true) +
-      field('visit_contact','1.4 Nama Pemilik / PIC Toko','text',{required:true,placeholder:'Nama pemilik atau kepala toko'}) +
-      field('visit_phone','1.5 Nomor Telepon PIC','tel',{required:true,placeholder:'Nomor telepon / WhatsApp PIC'}) +
-      field('b2b_sales','1.6 Estimasi Turnover / B2B Sales','text',{placeholder:'Nominal omset / estimasi penjualan toko'}) +
-      field('visit_notes','1.7 Catatan Kunjungan','textarea',{full:true,placeholder:'Kondisi outlet, kebutuhan, follow-up…'});
+      field('store_status','1.4 Status Toko','select',{required:true,blank:'Pilih status toko',options:[{value:'OPEN',label:'Buka'},{value:'CLOSED',label:'Tutup'}]}) +
+      '<fieldset class="visit-branch field-full" data-visit-branch="open" hidden disabled><div class="field-grid">' +
+      field('visit_contact','1.5 Nama Pemilik / PIC Toko','text',{required:true,placeholder:'Nama pemilik atau kepala toko'}) +
+      field('visit_phone','1.6 Nomor Telepon PIC','tel',{required:true,placeholder:'Nomor telepon / WhatsApp PIC'}) +
+      field('b2b_sales','1.7 Estimasi Turnover / B2B Sales','text',{placeholder:'Nominal omset / estimasi penjualan toko'}) +
+      '</div></fieldset>' +
+      '<fieldset class="visit-branch field-full" data-visit-branch="status-selected" hidden disabled>' +
+      field('visit_notes','1.8 Catatan Kunjungan','textarea',{required:true,full:true,placeholder:'Catat kondisi toko dan tindak lanjut kunjungan…'}) +
+      '</fieldset>';
 
     // Section 2: Kualifikasi Outlet (2.1 s/d 2.17)
     const skuRangeOptions = ['Braking Component', 'Linkage', 'Suspension', 'Tidak Pernah Menjual'];
@@ -1444,7 +1492,7 @@
       hint: 'Pilih kategori komponen yang dijual.'
     });
 
-    const stockBrandOptions = ['Belum diketahui', 'TRW', 'Akebono', 'Bendix', 'Birkens', 'MK KASHIYAMA', 'SANIKO', 'MONRO'];
+    const stockBrandOptions = ['Belum diketahui', 'Tidak ada stok aktif', 'TRW', 'Akebono', 'Bendix', 'Birkens', 'MK KASHIYAMA', 'SANIKO', 'MONRO'];
     const stockedBrandsDropdown = multiSelectDropdownHtml('ms-stocked-brands', 'stocked_brand', '2.3 Stok Aktif Brake / Steering / Suspension?', stockBrandOptions, {
       required: true,
       full: true,
@@ -1488,8 +1536,8 @@
       field('owner_engagement','2.13 Owner / Kepala Mekanik Bersedia Ikut Edukasi?','select',{required:true,blank:'Pilih kesediaan',options:['Ya','Tidak','Perlu follow-up']}) +
       skuRangeDropdown +
       field('purchase_frequency','2.15 Frekuensi Restock Toko','select',{required:true,blank:'Pilih frekuensi',options:['Mingguan','2 Mingguan','Bulanan','Tidak rutin','Belum diketahui']}) +
-      field('eligible','2.16 Sales Follow Up / Hasil Kualifikasi','select',{required:true,blank:'Pilih hasil kualifikasi',options:[{value:'Ya',label:'Lolos Qualified otomatis / Ya — Qualified'},{value:'Tidak',label:'Tidak Qualified'}]}) +
-      field('qualification_reason','2.17 Alasan Kualifikasi / Catatan Follow-up','textarea',{full:true,placeholder:'Wajib diisi bila tidak qualified, atau catatan kebutuhan bila qualified.'});
+      '<div class="notice field-full"><strong>2.16 Sales Follow Up / Hasil Kualifikasi</strong><p class="small">Hasil dan alasannya dihitung otomatis saat kuesioner disimpan.</p></div>' +
+      field('qualification_reason','2.17 Catatan Follow-up','textarea',{full:true,placeholder:'Catatan tambahan untuk tindak lanjut (opsional).'});
 
     // Section 3: Audit & POSM (3.1 s/d 3.8)
     const posmOptions = ['Tidak ada', 'Spanduk', 'Poster', 'Banner', 'Sticker', 'Lainnya'];
@@ -1554,10 +1602,12 @@
       (state.openAttendance ? '' : '<div class="notice warning">Wajib Check In dengan foto + GPS sebelum menyimpan kuesioner.</div>') +
       '<form data-form="visit" class="card">' +
         section('1','Data Kunjungan',visitSection,'Foto tampak depan & tampak dalam toko menjadi evidence utama.') +
+        '<fieldset class="visit-branch visit-questionnaire" data-visit-branch="open" hidden disabled>' +
         section('2','Kualifikasi Outlet',qualSection,'Pastikan verifikasi stok aktif, SOW final, dan brand fast moving.') +
         section('3','Audit & POSM',posmSection,'Pemasangan, penggantian atau perbaikan POSM wajib melampirkan foto Before & After.') +
         section('4','Edukasi Produk',eduSection,'Sampaikan product knowledge dan program promosi resmi TRW.') +
         section('5','Survey TRW & Market Insight',surveySection,'Petakan ketersediaan stok, harga, pembanding, persepsi dan unmet demand.') +
+        '</fieldset>' +
         '<div class="notice warning small">Penyimpanan kuesioner memerlukan koneksi internet. GPS yang valid dari survei digunakan untuk memperbarui lokasi outlet.</div>' +
         '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="home">Batal</button><button type="submit" class="btn btn-primary">Simpan Kuesioner Survey</button></div>' +
       '</form>' 
@@ -1598,6 +1648,141 @@
       (state.clientExporting ? ' disabled>Menyiapkan Excel…' : '>Unduh Excel (.xlsx)') + '</button></div></form>';
   }
 
+  function canAccessFmReports() {
+    return ['ADMIN', 'CLIENT'].includes(state.user?.role);
+  }
+
+  function visitReviewLink(filter = 'all', label = 'Tinjau kunjungan FM') {
+    return '<button type="button" class="btn btn-plain" data-act="open-visit-review" data-filter="' + esc(filter) + '">' + esc(label) + '</button>';
+  }
+
+  function visitDetailButton(id) {
+    return id ? '<button type="button" class="link-btn" data-act="visit-detail" data-id="' + esc(id) + '">Lihat detail & foto</button>' : '';
+  }
+
+  function visitReviewDashboardCard() {
+    return '<section class="card"><div class="card-head"><div><h2>Tinjauan kunjungan FM</h2><p>Periksa hasil kualifikasi dan bukti foto setiap kunjungan.</p></div></div><div class="row">' +
+      visitReviewLink() + visitReviewLink('missing', 'Cek foto belum lengkap') + visitReviewLink('closed', 'Kunjungan toko tutup') + '</div></section>';
+  }
+
+  const VISIT_REVIEW_FILTERS = [
+    ['all', 'Semua kunjungan'], ['qualified', 'Qualified'], ['followup', 'Prioritas sales'],
+    ['closed', 'Toko tutup'], ['missing', 'Bukti belum lengkap']
+  ];
+
+  function visitReviewPage() {
+    if (!canAccessFmReports()) return pageHead('Akses terbatas', 'Tinjauan kunjungan tersedia untuk Admin dan Client.');
+    const { filters, data, loading, error } = state.visitReview;
+    const filter = filters.filter || 'all';
+    const chips = VISIT_REVIEW_FILTERS.map(([key, label]) =>
+      filterButton('visit-review-filter', key, label + (data ? ' (' + fmtNum(data.summary[key]) + ')' : ''), filter === key)
+    ).join('');
+    const controls = '<form data-form="visitReviewSearch" class="card"><div class="field-grid">' +
+      field('review_q', 'Cari outlet, kota, atau petugas FM', 'search', { full: true, value: filters.q || '' }) +
+      field('review_from', 'Tanggal mulai', 'date', { value: filters.from || '' }) +
+      field('review_to', 'Tanggal akhir', 'date', { value: filters.to || '' }) + '</div>' +
+      '<div class="form-actions"><button class="btn btn-primary" type="submit">Terapkan filter</button></div></form>';
+    let results = '<p role="status">Memuat kunjungan…</p>';
+    if (error) results = '<p class="notice error" role="alert">' + esc(error) + '</p><button class="btn btn-plain" data-act="retry-visit-review">Coba lagi</button>';
+    else if (!loading && data) {
+      const rows = data.items.map((row) => {
+        const status = row.closed ? 'Toko tutup' : row.qualified ? 'Qualified' : row.assessed ? 'Tidak Qualified' : 'Belum dinilai';
+        return [esc(fmtDate(row.visit_date)), '<strong>' + esc(row.outlet_name) + '</strong><div class="muted small">' +
+          esc([row.city, row.user_name].filter(Boolean).join(' · ')) + '</div>',
+          esc(status + (row.followup ? ' · Prioritas sales' : '')), esc(row.photo_count + '/2 foto'), visitDetailButton(row.visit_id)];
+      });
+      const first = data.offset + 1;
+      const end = data.offset + rows.length;
+      results = rows.length ? '<p class="small muted" role="status">' + fmtNum(first) + '–' + fmtNum(end) + ' dari ' + fmtNum(data.total) + ' kunjungan</p>' +
+        tableMarkup(['Tanggal', 'Outlet / petugas', 'Status', 'Evidence', 'Detail'], rows, 'Daftar kunjungan FM') +
+        '<div class="row form-actions">' +
+        (data.offset > 0 ? '<button class="btn btn-plain" data-act="visit-review-page" data-offset="' + Math.max(0, data.offset - data.pageSize) + '">Sebelumnya</button>' : '') +
+        (end < data.total ? '<button class="btn btn-plain" data-act="visit-review-page" data-offset="' + end + '">Berikutnya</button>' : '') + '</div>'
+        : '<div class="empty-state">Tidak ada kunjungan yang cocok dengan filter.</div>';
+    }
+    return pageHead('Tinjauan kunjungan FM', 'Buka detail kunjungan, alasan kualifikasi, dan foto outlet.') + controls +
+      '<section class="card"><div class="filter-row" aria-label="Status kunjungan">' + chips + '</div>' +
+      (filter === 'followup' ? '<p class="small muted">Kunjungan qualified dengan purchase intent 4–5.</p>' : '') + results + '</section>';
+  }
+
+  async function loadVisitReview(filters = state.visitReview.filters, offset = 0) {
+    if (!canAccessFmReports()) return;
+    const review = { filters, offset, data: null, loading: true, error: '' };
+    state.visitReview = review;
+    const token = state.token;
+    render();
+    try {
+      review.data = await apiGet('reviewVisits', { ...filters, offset });
+    } catch (error) {
+      review.error = error.message;
+    } finally {
+      review.loading = false;
+      if (state.visitReview === review && state.token === token && state.page === 'visitReview') render();
+    }
+  }
+
+  function showReadOnlyDialog(title, html) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal visit-read-dialog';
+    dialog.setAttribute('aria-label', title);
+    dialog.innerHTML = '<div class="card-head"><h2>' + esc(title) +
+      '</h2><form method="dialog"><button class="btn btn-plain" autofocus>Tutup</button></form></div>' +
+      '<div class="visit-dialog-content">' + html + '</div>';
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    return dialog;
+  }
+
+  async function showVisitDetail(visitId) {
+    if (!canAccessFmReports()) return;
+    const token = state.token;
+    const dialog = showReadOnlyDialog('Detail kunjungan FM', '<p role="status">Memuat detail kunjungan…</p>');
+    const content = $('.visit-dialog-content', dialog);
+    const active = () => dialog.open && state.token === token;
+    try {
+      const { visit, outlet, qualification, survey, posm, education, photos, user_name, contact } = await apiGet('reviewVisit', { visit_id: visitId });
+      if (!active()) return;
+      const isYes = (value) => ['true', 'yes', 'ya', '1'].includes(String(value).toLowerCase());
+      const status = visit.status === 'STORE_CLOSED' ? 'Toko tutup' : !qualification ? 'Belum dinilai' :
+        isYes(qualification.eligible) && isYes(qualification.evidence_ok) ? 'Qualified' : 'Tidak Qualified';
+      const facts = [
+        ['Tanggal kunjungan', fmtDate(visit.visit_date)], ['Petugas FM', user_name], ['Tipe kunjungan', visit.visit_type],
+        ['Check In', visit.checkin_at && fmtDateTime(visit.checkin_at)], ['Check Out', visit.checkout_at && fmtDateTime(visit.checkout_at)],
+        ['Alamat', [outlet.address, outlet.area, outlet.city].filter(Boolean).join(', ')],
+        ['Nama Pemilik / PIC Toko', contact?.contact_name], ['Nomor Telepon PIC', contact?.contact_phone],
+        ['Sumber kontak PIC', contact?.contact_source], ['Status', status], ['Segmen', qualification?.segment_final], ['Alasan / follow-up', qualification?.reason],
+        ['POSM', [posm?.posm_type, posm?.action].filter(Boolean).join(' · ')],
+        ['Edukasi produk', education?.education_done !== undefined && education ? (isYes(education.education_done) ? education.education_type || 'Dilakukan' : 'Tidak dilakukan') : ''],
+        ['Catatan kunjungan', visit.notes], ['Purchase intent', survey?.purchase_intent],
+        ['Stok TRW', survey?.trw_stock], ['Kompetitor', survey?.competitor_brand],
+        ['Kategori SKU', survey?.preferred_sku], ['Kebutuhan outlet', survey?.unmet_demand]
+      ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+      const kinds = [['OUTLET_FRONT', 'Foto tampak depan'], ['OUTLET_INSIDE', 'Foto tampak dalam']];
+      content.innerHTML = '<h3>' + esc(outlet.outlet_name || visit.visit_id) + '</h3><dl class="visit-facts">' +
+        facts.map(([label, value]) => '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') +
+        '</dl><div class="visit-photo-grid">' + kinds.map(([kind, label]) => '<figure class="visit-evidence"><figcaption>' +
+          esc(label) + '</figcaption><div data-visit-photo="' + kind + '" role="status">' +
+          (photos.includes(kind) ? 'Memuat foto…' : 'Foto belum tersedia.') + '</div></figure>').join('') + '</div>';
+      await Promise.all(kinds.filter(([kind]) => photos.includes(kind)).map(async ([kind, label]) => {
+        const target = $('[data-visit-photo="' + kind + '"]', content);
+        try {
+          const photo = await apiGet('reviewVisitPhoto', { visit_id: visitId, kind });
+          if (!active()) return;
+          if (!/^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(photo.data_url)) throw new Error('Foto tidak dapat ditampilkan.');
+          const image = document.createElement('img');
+          image.alt = label;
+          image.src = photo.data_url;
+          target.replaceChildren(image);
+        } catch (error) {
+          if (active()) target.textContent = error.message || 'Foto gagal dimuat.';
+        }
+      }));
+    } catch (error) {
+      if (active()) content.textContent = error.message || 'Detail kunjungan gagal dimuat.';
+    }
+  }
+
   function reportsPage() {
     const isClient = state.user.role === 'CLIENT';
     const m = (state.dashboard && state.dashboard.metrics) || {};
@@ -1609,7 +1794,7 @@
     const periodCards = '<div class="card"><div class="card-head"><div><h2>Ringkasan ' + ({daily:'harian',weekly:'mingguan',monthly:'bulanan'}[state.periodTab]) + '</h2><p class="muted small">' + esc(current.range || 'Muat data laporan untuk menghitung periode.') + '</p></div><button class="btn btn-small btn-plain" data-act="refresh-reports">Muat ulang</button></div><div class="grid grid-3 metric-grid">' + metricCard('FM visits',current.visits, null,'Visit tersimpan') + metricCard('POSM reports',current.posm,null,'Audit / tindakan POSM') + metricCard('Edukasi',current.education,null,'Log edukasi') + metricCard('Outlet qualification',current.qualifications,null,'Hasil verifikasi outlet') + metricCard('TRW surveys',current.surveys,null,'Survey FM') + metricCard('Competitor records',current.competitors,null,'Observasi kompetitor terstruktur') + metricCard('SPG market insight',current.spgSurveys,null,'Survey pada sesi activation') + metricCard('SPG activation days',current.activations,null,'Hari aktivasi') + metricCard('End-user interactions',current.interactions,null,'Interaksi agregat') + '</div>' + csvActions + '</div>';
     const tabsHead = '<div class="filter-row period-tabs" role="group" aria-label="Periode laporan">' + tabs + '</div>';
     const table = reportListSection();
-    return pageHead('Laporan & evidence','Rekap periode, aktivitas lapangan, dan ekspor data.') + (isClient ? clientExportCard() : '') +
+    return pageHead('Laporan & evidence','Rekap periode, aktivitas lapangan, dan ekspor data.', canAccessFmReports() ? visitReviewLink() : '') + (canAccessFmReports() ? clientExportCard() : '') +
       '<div class="card metric-strip"><div class="grid grid-3 metric-grid">' + metricCard('Unique outlets',m.uniqueVisited,180,'Outlet unik yang pernah dikunjungi') + metricCard('Evidence records',m.evidence,null,'Foto dan geo records') + metricCard('Open issues',m.openIssues,null,'Belum closed') + '</div></div>' + tabsHead + periodCards + '<div class="card"><div class="card-head"><div><h2>Aktivitas terbaru</h2><p class="muted small">Pilih kategori untuk melihat detail.</p></div></div><div class="filter-row report-tabs" role="group" aria-label="Kategori aktivitas">' + [['visits','FM Visit'],['attendance','Check In/Out'],['qualifications','Qualification'],['posm','POSM'],['education','Edukasi'],['surveys','Survey FM'],['competitors','Kompetitor'],['spgSurveys','Survey SPG'],['activations','SPG'],['interactions','Interaksi'],['issues','Issues'],['evidence','Evidence']].map(([key,label]) => filterButton('report-list-tab', key, label, state.reportTab === key, 'tab')).join('') + '</div>' + table + '</div>';
   }
   function reportListSection() {
@@ -1621,11 +1806,13 @@
     const cells = rows.slice(0, 30).map((row) => {
       const time = row.visit_date || row.work_date || row.activation_date || row.date || row.created_at || row.checkin_at;
       const outlet = outletName(row.outlet_id) || row.outlet_id || row.attendance_id || row.visit_id || row.issue_id || row.activation_id || row.interaction_id || '—';
-      const detail = row.status || row.action || row.kind || row.issue || row.notes || row.count || names[key];
+      const detail = row.status === 'STORE_CLOSED'
+        ? ['Toko tutup', state.user.role !== 'CLIENT' && row.notes].filter(Boolean).join(' · ')
+        : (row.status || row.action || row.kind || row.issue || row.notes || row.count || names[key]);
       return [
         esc(fmtDateTime(time)),
         '<strong>' + esc(outlet) + '</strong><div class="tiny muted">' + esc(row.user_name || userName(row.user_id) || row.user_id || '') + '</div>',
-        esc(detail)
+        esc(detail) + (key === 'visits' && canAccessFmReports() ? '<div>' + visitDetailButton(row.visit_id) + '</div>' : '')
       ];
     });
     return tableMarkup(['Waktu / tanggal', 'Outlet / record', 'Status / detail'], cells, names[key]);
@@ -1647,7 +1834,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.12</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.15-rc1</p>';
   }
 
   function usersPage() {
@@ -1761,10 +1948,24 @@
     if (list) list.innerHTML = beatPlanRows();
   }
 
+  function beatAssigneeOptions() {
+    return state.users.filter((user) => user.active && user.role === 'FM')
+      .map((user) => ({ value: String(user.user_id), label: user.full_name + ' · FM' }));
+  }
+
+  function renderBeatAssignees() {
+    const select = $('#field-beat_user');
+    if (!select) return;
+    const selected = select.value;
+    select.replaceChildren(new Option('Pilih Petugas FM', ''), ...beatAssigneeOptions()
+      .map(({ label, value }) => new Option(label, value)));
+    if ([...select.options].some((option) => option.value === selected)) select.value = selected;
+  }
+
   function beatPlanPage() {
     if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
     const canEdit = ['ADMIN','TL'].includes(state.user.role);
-    const userOptions = state.users.filter((u) => u.active && u.role === 'FM').map((u) => ({value:u.user_id,label:u.full_name + ' · FM'}));
+    const userOptions = beatAssigneeOptions();
     const picker = state.beatPicker;
     const baseFields = field('beat_date','Tanggal Rute','date',{required:true,value:localDate()}) +
       field('beat_week','Minggu Program','text',{placeholder:'Contoh: Week 03'}) +
@@ -1809,17 +2010,39 @@
   }
 
   async function submitVisitForm(form) {
-    if (!state.openAttendance || !state.openAttendance.attendance_id) throw new Error('Lakukan Check In dengan foto dan GPS sebelum menyimpan survey.');
-    if (!state.selectedOutlet) throw new Error('Pilih outlet terlebih dahulu.');
+    const attendance = state.openAttendance;
+    const outlet = state.selectedOutlet;
+    if (!attendance?.attendance_id) throw new Error('Lakukan Check In dengan foto dan GPS sebelum menyimpan survey.');
+    if (!outlet) throw new Error('Pilih outlet terlebih dahulu.');
+
+    const visitType = fieldVal(form, 'visit_type');
+    const storeStatus = fieldVal(form, 'store_status');
+    const notes = fieldVal(form, 'visit_notes');
+    if (!visitType) throw new Error('1.1 Tipe kunjungan wajib dipilih.');
 
     const visitPhoto = formPhoto('outlet');
     if (!visitPhoto) throw new Error('1.2 Foto tampak depan toko wajib diambil.');
     const insidePhoto = formPhoto('outlet_inside');
     if (!insidePhoto) throw new Error('1.3 Foto tampak dalam toko wajib diambil.');
-    if (!fieldVal(form, 'visit_contact')) throw new Error('1.4 Nama pemilik / PIC toko wajib diisi.');
-    if (!fieldVal(form, 'visit_phone')) throw new Error('1.5 Nomor telepon PIC wajib diisi.');
+    if (!['OPEN', 'CLOSED'].includes(storeStatus)) throw new Error('1.4 Status toko wajib dipilih.');
+    if (!notes) throw new Error('1.8 Catatan kunjungan wajib diisi.');
+    const visit = {
+      outlet_id: outlet.outlet_id,
+      visit_type: visitType,
+      attendance_id: attendance.attendance_id,
+      store_status: storeStatus,
+      notes: notes,
+      outlet_photo: { dataUrl: visitPhoto.dataUrl, mimeType: 'image/jpeg' },
+      outlet_inside_photo: { dataUrl: insidePhoto.dataUrl, mimeType: 'image/jpeg' }
+    };
+    if (storeStatus === 'CLOSED') {
+      await saveVisitQuestionnaire(visit);
+      return;
+    }
 
-    const eligible = fieldVal(form, 'eligible') === 'Ya';
+    if (!fieldVal(form, 'visit_contact')) throw new Error('1.5 Nama pemilik / PIC toko wajib diisi.');
+    if (!fieldVal(form, 'visit_phone')) throw new Error('1.6 Nomor telepon PIC wajib diisi.');
+
     const selectedOutletType = fieldVal(form, 'outlet_type');
     if (!selectedOutletType) throw new Error('2.1 Tipe outlet wajib dipilih.');
 
@@ -1858,8 +2081,6 @@
     if (!fieldVal(form, 'owner_engagement')) throw new Error('2.13 Kesediaan edukasi wajib dipilih.');
     if (!skuRangeVal) throw new Error('2.14 Range SKU relevan wajib dipilih minimal 1.');
     if (!fieldVal(form, 'purchase_frequency')) throw new Error('2.15 Frekuensi restock wajib dipilih.');
-    if (!fieldVal(form, 'eligible')) throw new Error('2.16 Hasil kualifikasi wajib dipilih.');
-    if (!eligible && !fieldVal(form, 'qualification_reason')) throw new Error('2.17 Alasan tidak qualified wajib diisi.');
 
     // POSM validations
     const posmAction = fieldVal(form, 'posm_action') || 'Tidak ada perubahan';
@@ -1879,65 +2100,32 @@
     const freeCompBrand = fieldVal(form, 'current_brand');
     const allCompBrands = checkedCompBrands.concat(freeCompBrand ? [freeCompBrand] : []).join(', ');
 
-    toast('Membaca lokasi GPS…');
-    const geo = await getGeo();
-    const outlet = state.selectedOutlet;
-
-    if (!state.visitFlow) {
-      state.visitFlow = {
-        visitId: uid('VIS'),
-        qualificationId: uid('QLF'),
-        posmId: uid('POS'),
-        educationId: uid('EDU'),
-        surveyId: uid('SRV'),
-        competitorId: uid('CMP'),
-        outletEvidenceId: uid('EVD'),
-        outletInsideEvidenceId: uid('EVD'),
-        posmBeforeEvidenceId: uid('EVD'),
-        posmAfterEvidenceId: uid('EVD')
-      };
-    }
-    const ids = state.visitFlow;
+    const ids = visitFlowIds();
 
     // POSM validations
     const checkedPosmTypes = Array.from(form.querySelectorAll('input[name="posm_type"]:checked')).map((c) => c.value);
     const posmTypeVal = checkedPosmTypes.length ? checkedPosmTypes.join(', ') : 'Tidak ada';
 
     const payload = {
-      visit_id: ids.visitId,
-      outlet_id: outlet.outlet_id,
-      visit_type: fieldVal(form, 'visit_type') || 'Existing',
-      attendance_id: state.openAttendance.attendance_id,
-      visit_at: new Date().toISOString(),
-      lat: geo.lat,
-      lng: geo.lng,
-      accuracy: geo.accuracy,
-      notes: fieldVal(form, 'visit_notes'),
-      status: 'SUBMITTED',
-      outlet_photo: visitPhoto ? { dataUrl: visitPhoto.dataUrl, mimeType: 'image/jpeg' } : null,
-      outlet_inside_photo: insidePhoto ? { dataUrl: insidePhoto.dataUrl, mimeType: 'image/jpeg' } : null,
-      outlet_evidence_id: ids.outletEvidenceId,
-      outlet_inside_evidence_id: ids.outletInsideEvidenceId,
+      ...visit,
       qualification: {
         qualification_id: ids.qualificationId,
         outlet_type: selectedOutletType,
         active_bays: fieldVal(form, 'active_bays'),
-        brake_steering_stock_confirmed: fieldVal(form, 'trw_in_stock') === 'Ya' || checkedStockBrands.length > 0 ? 'Ya' : 'Belum diketahui',
         brake_brands_stocked: brakeBrandsStocked,
         brand_monthly_volume: brandMonthlyVolume,
         segment_final: fieldVal(form, 'segment_final'),
         brand_count: fieldVal(form, 'brand_count'),
         fastest_moving_brand: fieldVal(form, 'fastest_moving_brand'),
         fastest_moving_pct: fieldVal(form, 'fastest_moving_pct'),
-        sku_count: checkedSkuRange.length || 1,
+        sku_count: checkedSkuRange.filter((sku) => sku !== 'Tidak Pernah Menjual').length,
         purchase_history_signal: fieldVal(form, 'purchase_history_signal'),
-        brake_categories: fieldVal(form, 'brake_categories') || 'Semua (Hydraulic, Friction, Shock Absorber)',
+        brake_categories: fieldVal(form, 'purchase_history_signal') === 'Ya' ? fieldVal(form, 'brake_categories') : '',
         owner_engagement: fieldVal(form, 'owner_engagement'),
         sku_range: skuRangeVal,
         purchase_frequency: fieldVal(form, 'purchase_frequency'),
         trw_shelf_presence: fieldVal(form, 'trw_shelf_presence'),
         trw_in_stock: fieldVal(form, 'trw_in_stock'),
-        eligible: eligible,
         reason: fieldVal(form, 'qualification_reason'),
         contact_name: fieldVal(form, 'visit_contact'),
         contact_phone: fieldVal(form, 'visit_phone'),
@@ -2000,20 +2188,36 @@
       }
     };
 
-    await apiPost('saveFullVisit', payload);
+    await saveVisitQuestionnaire(payload);
+  }
 
-    if (state.user.role === 'FM' && state.fmRoute) {
-      const item = (state.fmRoute.items || []).find((i) => String(i.outlet_id) === String(outlet.outlet_id));
-      if (item) {
-        item.status = 'COMPLETED';
-        item.visit_count = Number(item.visit_count || 0) + 1;
-      }
-      if (state.fmRoute.stats) {
-        state.fmRoute.stats.completed = Number(state.fmRoute.stats.completed || 0) + 1;
-        state.fmRoute.stats.evidence = Number(state.fmRoute.stats.evidence || 0) + 2;
-      }
-      metaPut('fmRoute', state.fmRoute);
+  function visitFlowIds() {
+    if (!state.visitFlow) {
+      state.visitFlow = {
+        visitId: uid('VIS'),
+        qualificationId: uid('QLF'),
+        posmId: uid('POS'),
+        educationId: uid('EDU'),
+        surveyId: uid('SRV'),
+        competitorId: uid('CMP'),
+        outletEvidenceId: uid('EVD'),
+        outletInsideEvidenceId: uid('EVD'),
+        posmBeforeEvidenceId: uid('EVD'),
+        posmAfterEvidenceId: uid('EVD')
+      };
     }
+    return state.visitFlow;
+  }
+
+  async function saveVisitQuestionnaire(payload) {
+    const ids = visitFlowIds();
+    toast('Membaca lokasi GPS…');
+    const geo = await getGeo();
+    const result = await apiPost('saveFullVisit', {
+      ...payload, ...geo, visit_id: ids.visitId, visit_at: new Date().toISOString(),
+      outlet_evidence_id: ids.outletEvidenceId, outlet_inside_evidence_id: ids.outletInsideEvidenceId
+    });
+    invalidateOutletDirectory();
 
     state.visitFlow = null;
     state.photos = {};
@@ -2022,8 +2226,15 @@
     state.signatureCapturedAt = '';
     state.inputType = '';
     state.page = 'home';
+    markPage('home');
     render();
-    toast('Kuesioner survey berhasil disimpan ke server.', 'ok');
+    toast(payload.store_status === 'CLOSED' ? 'Kunjungan toko tutup berhasil disimpan.' : 'Kuesioner survey berhasil disimpan ke server.', 'ok');
+    if (result.qualification) {
+      const outcome = result.qualification;
+      const reasons = (outcome.reasons || []).map((reason) => '<li>' + esc(reason) + '</li>').join('');
+      showReadOnlyDialog('Hasil kualifikasi', '<p><strong>' + (outcome.eligible ? 'Qualified' : 'Tidak Qualified') +
+        '</strong></p>' + (reasons ? '<ul>' + reasons + '</ul>' : ''));
+    }
     await refreshAll(false);
   }
 
@@ -2053,13 +2264,13 @@
       const spgSurveyId = state.spgSurveyFlowId || (state.spgSurveyFlowId = uid('SPS'));
       await apiPost('saveSpgSurvey', { spg_survey_id: spgSurveyId, activation_id: activation, outlet_id: state.selectedOutlet.outlet_id, attendance_id: state.openAttendance ? state.openAttendance.attendance_id : '', purchase_intent: fieldVal(form,'interaction_intent'), current_brand: fieldVal(form,'spg_current_brand'), current_volume: fieldVal(form,'spg_current_volume'), trw_stock: fieldVal(form,'spg_trw_stock'), trw_price: fieldVal(form,'spg_trw_price'), competitor_brand: fieldVal(form,'spg_competitor_brand'), competitor_price: fieldVal(form,'spg_competitor_price'), barrier_switching: fieldVal(form,'spg_barrier_switching'), restock_frequency: fieldVal(form,'spg_restock_frequency'), preferred_sku: fieldVal(form,'spg_preferred_sku'), brand_awareness: fieldVal(form,'spg_brand_awareness'), quality_perception: fieldVal(form,'spg_quality_perception'), price_perception: fieldVal(form,'spg_price_perception'), unmet_demand: fieldVal(form,'spg_unmet_demand'), insight: fieldVal(form,'spg_market_insight') });
     }
-    state.interactionFlowId = ''; state.spgSurveyFlowId = ''; state.inputType = ''; state.page = 'home'; await refreshAll(false); toast(result.queued ? 'Interaksi masuk antrean.' : 'Interaksi berhasil disimpan.', 'ok'); render();
+    state.interactionFlowId = ''; state.spgSurveyFlowId = ''; state.inputType = ''; state.page = 'home'; markPage('home'); await refreshAll(false); toast(result.queued ? 'Interaksi masuk antrean.' : 'Interaksi berhasil disimpan.', 'ok'); render();
   }
 
   async function submitIssueForm(form) {
     if (!state.openAttendance || !state.openAttendance.attendance_id) throw new Error('Lakukan Check In dengan foto dan GPS sebelum menyimpan issue lapangan.');
     const result = await apiPost('saveIssue', { attendance_id: state.openAttendance.attendance_id, issue_id: (state.issueFlowId || (state.issueFlowId = uid('ISS'))), date: localDate(), outlet_id: state.selectedOutlet ? state.selectedOutlet.outlet_id : '', issue: fieldVal(form,'issue_title'), action: fieldVal(form,'issue_action'), owner: fieldVal(form,'issue_owner'), deadline: fieldVal(form,'issue_deadline'), status: 'OPEN', notes: 'Priority: ' + (fieldVal(form,'issue_priority') || 'Normal') + (fieldVal(form,'issue_notes') ? ' | ' + fieldVal(form,'issue_notes') : '') });
-    state.issueFlowId = ''; state.inputType = ''; state.page = 'reports'; await refreshAll(false); toast(result.queued ? 'Issue masuk antrean offline.' : 'Issue tersimpan.', 'ok'); render();
+    state.issueFlowId = ''; state.inputType = ''; state.page = 'reports'; markPage('reports'); await refreshAll(false); toast(result.queued ? 'Issue masuk antrean offline.' : 'Issue tersimpan.', 'ok'); render();
   }
 
   async function attendanceAction(kind, options = {}) {
@@ -2077,10 +2288,10 @@
       const result = await apiPost(kind, payload);
       if (kind === 'checkin') {
         state.openAttendance = { attendance_id: attendanceId, outlet_id: payload.outlet_id || '', checkin_at: at, status: 'OPEN', user_id: state.user.user_id, pending: !!result.queued };
-        await metaPut('openAttendance', state.openAttendance); localStorage.setItem(STORE.openAttendance, JSON.stringify(state.openAttendance));
+        await metaPut('openAttendance', state.openAttendance);
         toast(result.queued ? 'Check In disimpan di perangkat, menunggu sinkronisasi.' : 'Check In berhasil. Foto dan GPS tercatat.', 'ok');
       } else {
-        state.openAttendance = null; await metaDelete('openAttendance'); localStorage.removeItem(STORE.openAttendance);
+        state.openAttendance = null; await metaDelete('openAttendance');
         toast(result.queued ? 'Check Out disimpan di perangkat, menunggu sinkronisasi.' : 'Check Out berhasil. Foto dan GPS tercatat.', 'ok');
       }
       await refreshAll(false);
@@ -2103,13 +2314,16 @@
 
   async function refreshAll(showToast = true) {
     if (!state.token || !state.user) return;
+    const token = state.token;
+    const role = state.user.role;
     try {
-      if (!state.outletList || !state.outletList.length) {
-        state.dashboard = await metaGet('dashboard') || state.dashboard;
-        state.outletList = await metaGet('outlets') || state.outletList;
-        state.reports = await metaGet('reports') || state.reports;
-        state.attendance = await metaGet('attendance') || state.attendance;
-        if (state.user.role === 'FM') state.fmRoute = await metaGet('fmRoute') || state.fmRoute;
+      if (!state.outletList.length) {
+        const keys = ['dashboard','outlets','reports','attendance','openAttendance'];
+        if (role === 'FM') keys.push('fmRoute');
+        const cached = await Promise.all(keys.map(metaGet));
+        if (state.token !== token) return;
+        const properties = ['dashboard','outletList','reports','attendance','openAttendance','fmRoute'];
+        cached.forEach((item, index) => { if (item) state[properties[index]] = item; });
         render();
       }
 
@@ -2125,37 +2339,42 @@
         requests.push(apiGet('beatPlan').catch(() => ({ items: [] })));
       }
       const results = await Promise.all(requests);
+      if (state.token !== token) return;
       const dashboard = results[0], outlets = results[1], reports = results[2], attendance = results[3];
       const fmRoute = state.user.role === 'FM' ? results[4] : null;
 
-      if (['ADMIN','PM','TL'].includes(state.user.role)) {
-        const uIdx = state.user.role === 'FM' ? 5 : 4;
-        const bIdx = state.user.role === 'FM' ? 6 : 5;
-        if (results[uIdx] && results[uIdx].items) { state.users = results[uIdx].items; await metaPut('users', state.users); }
-        if (results[bIdx] && results[bIdx].items) { state.beatPlan = results[bIdx].items; await metaPut('beatPlan', state.beatPlan); }
+      const saves = [metaPut('dashboard', dashboard), metaPut('outlets', outlets.items || []), metaPut('reports', reports), metaPut('attendance', attendance)];
+      if (['ADMIN','PM','TL'].includes(role)) {
+        if (results[4]?.items) saves.push(applyTeamList(results[4].items, true));
+        if (results[5]?.items) { state.beatPlan = results[5].items; saves.push(metaPut('beatPlan', state.beatPlan)); }
       }
-
-      await Promise.all([metaPut('dashboard', dashboard), metaPut('outlets', outlets.items || []), metaPut('reports', reports), metaPut('attendance', attendance)]);
-      if (fmRoute) await metaPut('fmRoute', fmRoute);
+      if (fmRoute) { state.fmRoute = fmRoute; saves.push(metaPut('fmRoute', fmRoute)); }
       state.dashboard = dashboard; state.outletList = outlets.items || []; state.reports = reports; state.attendance = attendance;
-      if (fmRoute) state.fmRoute = fmRoute;
-      const queue = await queueAll();
+      await Promise.all(saves);
+      const pending = await queueAll();
+      if (state.token !== token) return;
+      const queue = pending.filter((item) => item.owner_user_id === state.user.user_id);
       const pendingCheckouts = new Set(queue.filter((i) => i.action === 'checkout').map((i) => i.payload.attendance_id));
       const pendingCheckins = queue.filter((i) => i.action === 'checkin').slice(-1)[0];
       let open = attendance.openAttendance || null;
       if (open && pendingCheckouts.has(open.attendance_id)) open = null;
       if (!open && pendingCheckins && !pendingCheckouts.has(pendingCheckins.payload.attendance_id)) open = { attendance_id: pendingCheckins.payload.attendance_id, outlet_id: pendingCheckins.payload.outlet_id || '', checkin_at: pendingCheckins.payload.at, status: 'OPEN', user_id: state.user.user_id, pending: true };
-      if (!open) {
-        const localOpen = readJson(localStorage.getItem(STORE.openAttendance), null);
-        if (localOpen && localOpen.user_id === state.user.user_id && !pendingCheckouts.has(localOpen.attendance_id)) open = localOpen;
+      const localOpen = state.openAttendance;
+      if (!open && localOpen?.pending && localOpen.user_id === state.user.user_id && !pendingCheckouts.has(localOpen.attendance_id)) {
+        open = localOpen;
       }
       state.openAttendance = open;
-      if (open) { localStorage.setItem(STORE.openAttendance, JSON.stringify(open)); await metaPut('openAttendance', open); }
-      else { localStorage.removeItem(STORE.openAttendance); await metaDelete('openAttendance'); }
+      if (open) await metaPut('openAttendance', open);
+      else await metaDelete('openAttendance');
+      if (state.token !== token) return;
       if (showToast) toast('Data terbaru berhasil dimuat.', 'ok');
-      render();
+      const routeForm = $('form[data-form="beatPlan"]');
+      if (routeForm && (routeForm.dataset.edited === 'true' || routeForm.contains(document.activeElement))) {
+        renderBeatPlanRows();
+      } else render();
       if (showToast) loadMapDirectory(true);
     } catch (error) {
+      if (state.token !== token) return;
       if (/Sesi berakhir|Sesi tidak ditemukan|Akun tidak aktif/i.test(error.message || '')) { signOutLocal(); toast('Sesi berakhir. Login kembali.', 'bad'); }
       else if (showToast) showError(error);
       render();
@@ -2163,7 +2382,14 @@
   }
 
   function signOutLocal() {
+    $('.visit-read-dialog')?.close();
+    state.visitReview = { filters: {}, offset: 0, data: null, loading: false, error: '' };
     state.clientExportRange = null;
+    Object.assign(state, { dashboard: null, outletList: [], reports: null, attendance: null,
+      users: [], beatPlan: [], fmRoute: null, openAttendance: null, selectedOutlet: null, photos: {},
+      visitFlow: null, activationFlow: null, interactionFlowId: '', spgSurveyFlowId: '', issueFlowId: '',
+      lastActivationId: '', inputType: '', signatureData: '', signatureDrawn: false, signatureCapturedAt: '',
+      issues: [], fmLocations: [], reportTab: 'visits', periodTab: 'daily' });
     currentLeafletMap?.stop();
     currentLeafletMap?.remove();
     currentLeafletMap = null;
@@ -2176,21 +2402,22 @@
     state.outletBrowse = null;
     state.outletQuery = '';
     state.outletFilter = 'all';
-    stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null); render(); }
+    stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; history.replaceState(null, '', location.pathname + location.search); render();
+  }
   async function loginSubmit(form) {
     const username = fieldVal(form, 'username');
     const password = form.elements.namedItem('password').value;
 
-    // Login via GET + fetch(credentials:'omit'): fast, no cookies, works everywhere
-    const result = await apiGet('login', { username: username, password: password }, { timeout: 15000 });
+    const result = await apiPost('login', { username, password }, { allowQueue: false });
 
     if (!result || !result.token || !result.user) throw new Error('Respons login tidak valid. Pastikan Code.gs dan deployment sudah diperbarui.');
-    state.token = result.token; state.user = result.user; state.page = 'home';
+    state.token = result.token; state.user = result.user; state.page = allowedPageFromUrl();
     localStorage.setItem(STORE.token, state.token); localStorage.setItem(STORE.user, JSON.stringify(state.user));
     toast('Login berhasil. Memuat data di latar belakang…', 'ok');
     if (state.user.role === 'FM') startFmLocationTracking();
     render();
     updateQueueState().catch(() => {});
+    refreshPageData(state.page);
     refreshAll(false).catch((error) => {
       console.warn('Background refresh failed:', error);
       toast('Anda sudah login. Sebagian data belum termuat; coba Muat Ulang Data.', 'bad');
@@ -2211,7 +2438,7 @@
   function downloadCSV(filename, headers, rows) {
     const lines = [headers].concat(rows).map((row) => row.map((value) => {
       let text = value == null ? '' : String(value);
-      if (/^[=+@\-]/.test(text)) text = "'" + text;
+      if (/^(?:[\t\r\n]|\s*[=+@-])/.test(text)) text = "'" + text;
       return '"' + text.replace(/"/g,'""') + '"';
     }).join(','));
     downloadBlob(filename, new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' }));
@@ -2234,7 +2461,7 @@
   }
 
   async function exportClientReport(form) {
-    if (state.user?.role !== 'CLIENT') throw new Error('Ekspor ini tersedia untuk akun Client.');
+    if (!canAccessFmReports()) throw new Error('Ekspor ini tersedia untuk akun Admin dan Client.');
     const token = state.token;
     const from = fieldVal(form, 'from');
     const to = fieldVal(form, 'to');
@@ -2253,6 +2480,7 @@
       throw error;
     }
     if (state.token !== token) return;
+    if (data.outletPicReporting !== true) throw new Error('Backend belum mendukung kolom PIC di Excel. Perbarui deployment sebelum mengunduh laporan.');
     if (!Array.isArray(data.visits)) throw new Error('Respons laporan belum lengkap. Coba lagi atau hubungi admin.');
     if (!data.visits.length) throw new Error('Tidak ada kunjungan FM pada rentang tanggal ini.');
     const workbook = await window.TRWClientReport.build(data);
@@ -2277,6 +2505,10 @@
     try {
       if (type === 'login') await loginSubmit(form);
       else if (isClientExport) await exportClientReport(form);
+      else if (type === 'visitReviewSearch') await loadVisitReview({
+        filter: state.visitReview.filters.filter || 'all',
+        q: fieldVal(form, 'review_q'), from: fieldVal(form, 'review_from'), to: fieldVal(form, 'review_to')
+      });
       else if (type === 'visit') await submitVisitForm(form);
       else if (type === 'activation') await submitActivationForm(form);
       else if (type === 'interaction') await submitInteractionForm(form);
@@ -2318,13 +2550,14 @@
         }, { allowQueue: false });
         if (state.token !== token || state.openAttendance?.attendance_id !== attendance.attendance_id) return;
         Object.assign(newOutlet, saved.outlet || { lat: saved.lat, lng: saved.lng, gps_accuracy: saved.gps_accuracy });
+        delete newOutlet.contact_name;
+        delete newOutlet.contact_phone;
         state.outletList = [newOutlet, ...state.outletList.filter((outlet) => String(outlet.outlet_id) !== outletId)];
         await metaPut('outlets', state.outletList);
 
         if (state.openAttendance) {
           state.openAttendance.outlet_id = outletId;
           await metaPut('openAttendance', state.openAttendance);
-          localStorage.setItem(STORE.openAttendance, JSON.stringify(state.openAttendance));
         }
 
         if (state.fmRoute) {
@@ -2350,12 +2583,14 @@
         state.selectedOutlet = newOutlet;
         state.inputType = 'visit';
         state.page = 'input';
-        if (outletCatalog.index) loadOutletCatalog(true);
+        invalidateOutletDirectory();
+        if (outletCatalog.index) loadOutletCatalog();
         toast('Outlet NOO ' + newOutlet.outlet_name + ' berhasil didaftarkan! Melanjutkan ke survey...', 'ok');
         render();
       } else if (type === 'createOutlet') {
         await apiPost('createOutlet',{outlet_id:uid('OUT'),outlet_name:fieldVal(form,'new_outlet_name'),city:fieldVal(form,'new_outlet_city'),area:fieldVal(form,'new_outlet_area'),address:fieldVal(form,'new_outlet_address'),type:fieldVal(form,'new_outlet_type'),segment_final:fieldVal(form,'new_outlet_segment'),priority:fieldVal(form,'new_outlet_priority'),contact_name:fieldVal(form,'new_outlet_contact'),contact_phone:fieldVal(form,'new_outlet_phone')},{allowQueue:false});
-        await refreshAll(false); state.page='outlets'; toast('Outlet berhasil ditambahkan.','ok'); render(); loadOutletCatalog(true); await requestOutletPage();
+        invalidateOutletDirectory();
+        await refreshAll(false); state.page='outlets'; markPage('outlets'); toast('Outlet berhasil ditambahkan.','ok'); render(); await requestOutletPage();
       } else if (type === 'beatPlan') {
         const picked = state.beatPicker.selected;
         const checked = [];
@@ -2489,6 +2724,11 @@
     }
   }
 
+  function invalidateOutletDirectory() {
+    outletCatalog = { index: outletCatalog.index, status: 'idle', pending: null };
+    mapDirectory = { items: mapDirectory.items, status: 'idle', pending: null };
+  }
+
   function outletCatalogKey() {
     return 'outletCatalog:' + state.user.user_id + ':' + state.user.role;
   }
@@ -2601,9 +2841,24 @@
     renderOutletResults();
   }
 
-  async function loadReports() { if (!navigator.onLine) { state.reports = await metaGet('reports') || state.reports; return; } const result = await apiGet('reports',{limit:100}); state.reports = result; await metaPut('reports', result); }
-  async function loadUsers() { if (!navigator.onLine) { state.users = await metaGet('users') || state.users; return; } const result = await apiGet(state.user.role === 'ADMIN' ? 'users' : 'team'); state.users = result.items || []; await metaPut('users', state.users); }
-  async function loadBeatPlan() { if (!navigator.onLine) { state.beatPlan = await metaGet('beatPlan') || state.beatPlan; return; } const result = await apiGet('beatPlan'); state.beatPlan = result.items || []; await metaPut('beatPlan', state.beatPlan); }
+  async function loadScopedPageData(key, action, params, project) {
+    const token = state.token;
+    const online = navigator.onLine;
+    const result = online ? project(await apiGet(action, params)) : await metaGet(key);
+    if (state.token !== token || !result) return;
+    state[key] = result;
+    if (key === 'users') renderBeatAssignees();
+    if (key === 'users' || key === 'beatPlan') renderBeatPlanRows();
+    if (online) await metaPut(key, result).catch(() => {});
+  }
+  async function applyTeamList(items, online) {
+    state.users = items;
+    renderBeatAssignees();
+    if (online) await metaPut('users', items).catch(() => {});
+  }
+  function loadReports() { return loadScopedPageData('reports', 'reports', { limit: 100 }, (result) => result); }
+  function loadUsers() { return loadScopedPageData('users', state.user.role === 'ADMIN' ? 'users' : 'team', {}, (result) => result.items || []); }
+  function loadBeatPlan() { return loadScopedPageData('beatPlan', 'beatPlan', {}, (result) => result.items || []); }
   function selectOutlet(id) {
     const matchesId = (outlet) => String(outlet.outlet_id) === String(id);
     const item = state.outletBrowse?.items?.find(matchesId) || activeOutletIndex().byId.get(String(id));
@@ -2654,7 +2909,8 @@
       newPasswordFields('new_password', 'Password baru'), 'Simpan password');
     if (!result) return;
     await apiPost('changePassword', { current_password: result.get('current_password'), new_password: result.get('new_password') }, { allowQueue: false });
-    toast('Password berhasil diganti.', 'ok');
+    signOutLocal();
+    toast('Password berhasil diganti. Silakan login kembali.', 'ok');
   }
 
   function confirmAction(title, message, action) {
@@ -2678,6 +2934,45 @@
     } catch (error) { if (navigator.onLine) toast(error.message || 'Data tidak berhasil dimuat.', 'bad'); }
   }
 
+  function allowedPageFromUrl() {
+    const page = location.hash.slice(1);
+    const role = state.user?.role;
+    if (!NAV_PAGES.has(page)) return 'home';
+    if (page === 'users' && role !== 'ADMIN') return 'home';
+    if (['beatplan','createOutlet'].includes(page) && !['ADMIN','PM','TL'].includes(role)) return 'home';
+    if (page === 'visitReview' && !canAccessFmReports()) return 'home';
+    return page;
+  }
+
+  function refreshPageData(page) {
+    if (page === 'outlets') return requestOutletPage();
+    if (page === 'visitReview') return loadVisitReview();
+    return loadCurrentPageData();
+  }
+
+  function openPage(page) {
+    const previous = state.page;
+    state.page = page;
+    state.drawerOpen = false;
+    if (page === 'input') state.inputType = '';
+    render();
+    if (page === 'home' && previous !== page) loadMapDirectory(true);
+    const view = $('.wrap');
+    return Promise.resolve(refreshPageData(page)).then(() => {
+      if (['reports','users','beatplan'].includes(page) && state.page === page && view?.isConnected &&
+          (!view.contains(document.activeElement) || document.activeElement === $('h1', view)) &&
+          !view.querySelector('form[data-edited]')) render();
+    });
+  }
+
+  function markPage(page) {
+    if (NAV_PAGES.has(page) && location.hash !== '#' + page) history.pushState(null, '', '#' + page);
+  }
+
+  window.addEventListener('popstate', () => {
+    if (state.token && state.user) openPage(allowedPageFromUrl()).catch(showError);
+  });
+
   document.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-act]'); if (!button) return;
     const act = button.dataset.act;
@@ -2690,25 +2985,9 @@
         button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^\S+/, button.textContent));
       }
       else if (act === 'nav') {
-        const previousPage = state.page;
-        state.page = button.dataset.page || 'home';
-        state.drawerOpen = false;
-        if (state.page === 'input') state.inputType = '';
-        // Navigation must never wait for the network. Paint the requested page first,
-        // then refresh only the data that page needs in the background.
-        render();
-        const destination = state.page;
-        if (destination === 'home' && previousPage !== 'home') loadMapDirectory(true);
-        if (destination === 'outlets') await requestOutletPage();
-        if (destination === 'createOutlet') loadCurrentPageData();
-        if (['reports', 'users', 'beatplan'].includes(destination)) {
-          const currentView = $('.wrap');
-          loadCurrentPageData().then(() => {
-            if (state.page === destination && currentView?.isConnected &&
-                (!currentView.contains(document.activeElement) || document.activeElement === $('h1', currentView)) &&
-                !currentView.querySelector('form[data-edited]')) render();
-          });
-        }
+        const page = button.dataset.page || 'home';
+        markPage(page);
+        await openPage(page);
       }
       else if (act === 'toggle-sidebar') {
         state.sidebarCollapsed = !state.sidebarCollapsed;
@@ -2723,10 +3002,23 @@
         setDrawer(false);
       }
       else if (act === 'refresh') {
+        if (state.page === 'visitReview') {
+          await loadVisitReview(state.visitReview.filters, state.visitReview.offset);
+          return;
+        }
         await refreshAll(true);
         if (state.page === 'outlets' || state.page === 'beatplan') await loadOutletCatalog(true);
         if (state.page === 'outlets') await requestOutletPage(state.outletBrowse?.offset || 0);
       }
+      else if (act === 'open-visit-review' && canAccessFmReports()) {
+        state.page = 'visitReview';
+        markPage('visitReview');
+        await loadVisitReview({ filter: button.dataset.filter });
+      }
+      else if (act === 'visit-review-filter') await loadVisitReview({ ...state.visitReview.filters, filter: button.dataset.filter });
+      else if (act === 'visit-review-page') await loadVisitReview(state.visitReview.filters, Number(button.dataset.offset));
+      else if (act === 'retry-visit-review') await loadVisitReview(state.visitReview.filters, state.visitReview.offset);
+      else if (act === 'visit-detail') await showVisitDetail(button.dataset.id);
       else if (act === 'refresh-reports') { await loadReports(); render(); toast('Laporan diperbarui.','ok'); }
       else if (act === 'refresh-users') { await loadUsers(); render(); }
       else if (act === 'toggle-ms') {
@@ -2759,7 +3051,9 @@
         container.querySelectorAll('.ms-item-row').forEach(row => {
           if (row.style.display !== 'none') {
             const cb = row.querySelector('input[type="checkbox"]');
-            if (cb && cb.value !== 'Tidak ada' && cb.value !== 'Belum diketahui') cb.checked = true;
+          if (!cb) return;
+          if (['Tidak ada', 'Belum diketahui', 'Tidak ada stok aktif', 'Tidak Pernah Menjual'].includes(cb.value)) cb.checked = false;
+          else cb.checked = true;
           }
         });
         const form = container.closest('form');
@@ -2789,7 +3083,7 @@
         if (button.disabled) $('#beat-outlet-search')?.focus({ preventScroll: true });
       }
       else if (act === 'refresh-beats') {
-        await Promise.all([loadBeatPlan(), loadOutletCatalog(true)]);
+        await Promise.all([loadBeatPlan(), loadUsers(), loadOutletCatalog(true)]);
         renderBeatPlanRows();
       }
       else if (act === 'checkin') await attendanceAction('checkin');
@@ -2858,7 +3152,7 @@
         state.page = 'input'; state.inputType = ''; render();
       }
       else if (act === 'clear-signature') { state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; const canvas=$('#owner-signature'); if(canvas){const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);} const status=$('#signature-status'); if(status) status.textContent='Belum ditandatangani.'; }
-      else if (act === 'clear-outlet') { state.selectedOutlet=null; state.inputType=''; state.visitFlow=null; state.activationFlow=null; state.photos={}; state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; state.lastActivationId=''; state.page='outlets'; render(); await requestOutletPage(); }
+      else if (act === 'clear-outlet') { state.selectedOutlet=null; state.inputType=''; state.visitFlow=null; state.activationFlow=null; state.photos={}; state.signatureData=''; state.signatureDrawn=false; state.signatureCapturedAt=''; state.lastActivationId=''; state.page='outlets'; markPage('outlets'); render(); await requestOutletPage(); }
       else if (act === 'start-input') { state.inputType = state.user.role === 'SPG' ? 'activation' : 'visit'; state.page='input'; render(); }
       else if (act === 'select-form') { state.inputType = button.dataset.formType || ''; state.page='input'; render(); }
       else if (act === 'report-tab') { state.periodTab=button.dataset.tab; render(); }
@@ -2986,7 +3280,7 @@
       try {
         if (!input.files || !input.files[0]) { delete state.photos[key]; if (preview) preview.innerHTML=''; return; }
         if (preview) preview.innerHTML = '<div class="photo-meta">Mengompres foto…</div>';
-        const photo = await compressPhoto(input.files[0]); state.photos[key] = photo;
+        const photo = await compressPhoto(input.files[0], input.form?.dataset.form === 'visit' ? 510000 : undefined); state.photos[key] = photo;
         if (preview) preview.innerHTML = '<img class="photo-preview" alt="Pratinjau ' + esc(key) + '" src="' + photo.dataUrl + '"><div class="photo-meta">Foto siap · ' + Math.round(photo.dataUrl.length * .75 / 1024) + ' KB</div>';
       } catch (error) { delete state.photos[key]; if (preview) preview.innerHTML=''; showError(error); }
     }
@@ -2996,11 +3290,20 @@
 
   async function init() {
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('./sw.js').catch(() => {});
-    try { await updateQueueState(); } catch (_) {}
+    try {
+      const local = readJson(localStorage.getItem(STORE.openAttendance), null);
+      if (local?.user_id === state.user?.user_id && local?.user_id) await metaPut('openAttendance', local);
+      localStorage.removeItem(STORE.openAttendance);
+      await dbRequest('meta', 'readwrite', (store) => { ACCOUNT_CACHE_KEYS.forEach((key) => store.delete(key)); });
+      await updateQueueState();
+    } catch (_) {}
     if (state.token && state.user) {
+      state.page = allowedPageFromUrl();
       if (state.user.role === 'FM') startFmLocationTracking();
-      try { await refreshAll(false); }
-      catch (_) { render(); }
+      try {
+        await refreshAll(false);
+        if (state.user) await openPage(state.page);
+      } catch (_) { render(); }
     } else render();
   }
   init();
