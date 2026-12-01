@@ -296,7 +296,7 @@
         ['Outlet unik dikunjungi', outlets.length, total.uniqueOutlets, 'Satu outlet dihitung sekali berdasarkan ID outlet.'],
         ['Kunjungan FM', visits.length, total.fmVisits, 'Kunjungan berulang dihitung sebagai kunjungan terpisah.'],
         ['Outlet qualified', qualifiedCount, null, 'Berdasarkan penilaian terakhir yang tersedia dalam periode.'],
-        ['Respons survei FM', surveys.length, null, 'Satu baris per respons pada tab Hasil Survey Lengkap.'],
+        ['Respons survei FM', surveys.length, null, 'Dihitung dari respons yang tersimpan untuk periode ini.'],
         ['Kunjungan dengan audit POSM', visits.filter((row) => row.posm.length).length, null, 'Termasuk audit tanpa perubahan POSM.'],
         ['Kunjungan dengan edukasi', visits.filter((row) => row.education.some((entry) => yesNo(entry.education_done) === 'Ya')).length, null, 'Edukasi tercatat sebagai diberikan.'],
         ['Respons dengan stok TRW', allMarket[3] || 0, null, 'Dari ' + (allMarket[7] || 0) + ' jawaban Ya atau Tidak.'],
@@ -394,12 +394,15 @@
         ['Kebutuhan belum terpenuhi', 52], ['Insight & rekomendasi', 54]]],
       ['Bukti', evidenceColumns]
     ];
+    const surveyedVisitIds = new Set(surveys.map((row) => String(row.visit_id)));
+    const detailRows = [...surveys, ...visits.filter((row) => !surveyedVisitIds.has(String(row.visit_id)))]
+      .sort((a, b) => b.visit_date.localeCompare(a.visit_date));
     reportSheet(workbook, {
-      name: '06 Hasil Survey Lengkap', title: 'Hasil Survey Lengkap', subtitle: period + ' · Satu baris per respons survei FM',
+      name: '06 Hasil Survey Lengkap', title: 'Hasil Survey Lengkap', subtitle: period + ' · Mencakup semua kunjungan FM, termasuk toko tutup',
       freeze: 3, groups, columns: groups.flatMap(([, columns]) => columns),
-      rows: surveys.map((row) => {
+      rows: detailRows.map((row) => {
         const q = row.qualification;
-        const s = row.survey;
+        const s = row.survey || {};
         return [...visitCells(row), s.survey_id, visitStatus(row), row.segment, q.outlet_type || row.outlet.type,
           row.qualificationStatus, q.reason, yesNo(q.evidence_ok), numeric(q.active_bays), yesNo(q.brake_steering_stock_confirmed),
           numeric(q.brand_count), numeric(q.sku_count), q.purchase_history_signal, yesNo(q.owner_engagement),
@@ -416,7 +419,7 @@
           s.restock_frequency, s.preferred_sku, s.brand_awareness, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
           ...evidenceCells(row)];
       }),
-      empty: 'Tidak ada respons survei FM pada periode ini.'
+      empty: 'Tidak ada kunjungan FM pada periode ini.'
     });
     return new Blob([await workbook.xlsx.writeBuffer()], { type: fileType });
   }
