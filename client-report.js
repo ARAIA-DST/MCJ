@@ -9,6 +9,14 @@
   const currency = '"Rp" #,##0';
   const percentage = '0.0%';
   const dateFormat = 'dd mmm yyyy';
+  const gpsFormat = '0.000000';
+  const reviewDistance = 200;
+  const gpsReview = {
+    near: 'Dalam ambang', far: 'Tinjau jarak', noCheckin: 'Check In belum terhubung',
+    noCheckout: 'Check Out belum tercatat', noGps: 'Koordinat GPS belum lengkap',
+    invalidTime: 'Waktu Check In / Out perlu ditinjau',
+    noAccuracy: 'Akurasi GPS tidak tersedia', weakGps: 'Akurasi GPS rendah'
+  };
   let loadingExcel;
 
   function loadExcel() {
@@ -97,7 +105,7 @@
   function tint(argb) { return { type: 'pattern', pattern: 'solid', fgColor: { argb } }; }
 
   function reportSheet(workbook, spec) {
-    const { name, title, subtitle, columns, rows } = spec;
+    const { name, title, subtitle, columns } = spec;
     const sheet = workbook.addWorksheet(name, {
       views: [{ state: 'frozen', ySplit: 5, xSplit: spec.freeze || 0, showGridLines: false }],
       properties: { defaultRowHeight: 20, tabColor: { argb: spec.accent ? colors.accent : colors.dark } }
@@ -135,8 +143,12 @@
       });
       sheet.getRow(4).height = 23;
     }
+    reportTable(sheet, spec, 5);
+    return sheet;
+  }
 
-    const header = sheet.getRow(5);
+  function reportTable(sheet, { columns, rows, filter, empty }, headerRow) {
+    const header = sheet.getRow(headerRow);
     header.values = columns.map((column) => column[0]);
     header.height = 34;
     header.eachCell((cell) => {
@@ -144,8 +156,8 @@
       cell.font = { name: 'Calibri', bold: true, color: { argb: colors.white } };
       cell.alignment = { vertical: 'middle', wrapText: true };
     });
-    if (rows.length && spec.filter !== false) {
-      sheet.autoFilter = { from: { row: 5, column: 1 }, to: { row: 5 + rows.length, column: columns.length } };
+    if (rows.length && filter !== false) {
+      sheet.autoFilter = { from: { row: headerRow, column: 1 }, to: { row: headerRow + rows.length, column: columns.length } };
     }
     rows.forEach((values, index) => {
       const row = sheet.addRow(values);
@@ -167,13 +179,64 @@
       row.height = Math.min(120, Math.max(21, 13 * lines + 7));
     });
     if (!rows.length) {
-      sheet.mergeCells(6, 1, 6, Math.min(columns.length, 4));
-      sheet.getCell('A6').value = spec.empty || 'Belum ada data pada periode ini.';
-      sheet.getCell('A6').font = { italic: true, color: { argb: colors.muted } };
-      sheet.getCell('A6').alignment = { wrapText: true, vertical: 'middle', indent: 1 };
-      sheet.getRow(6).height = 30;
+      const row = headerRow + 1;
+      sheet.mergeCells(row, 1, row, Math.min(columns.length, 4));
+      const cell = sheet.getCell(row, 1);
+      cell.value = empty || 'Belum ada data pada periode ini.';
+      cell.font = { italic: true, color: { argb: colors.muted } };
+      cell.alignment = { wrapText: true, vertical: 'middle', indent: 1 };
+      sheet.getRow(row).height = 30;
     }
-    return sheet;
+  }
+
+  function gpsNumber(value) {
+    if (!['number', 'string'].includes(typeof value) || !String(value).trim()) return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+
+  function gpsPoint(lat, lng) {
+    const point = [gpsNumber(lat), gpsNumber(lng)];
+    return point.includes(null) || Math.abs(point[0]) > 90 || Math.abs(point[1]) > 180 ||
+      (point[0] === 0 && point[1] === 0) ? null : point;
+  }
+
+  function mapsLink(query, label) {
+    return query ? { text: label, hyperlink: 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query) } : null;
+  }
+
+  function outletMaps(outlet) {
+    const point = gpsPoint(outlet.lat, outlet.lng);
+    const address = [outlet.outlet_name, outlet.address, outlet.city].filter(Boolean).join(', ');
+    return point ? mapsLink(point.join(','), 'Buka titik outlet') : mapsLink(address, 'Cari outlet di Maps');
+  }
+
+  function gpsDistance(a, b) {
+    const rad = Math.PI / 180;
+    const hav = Math.sin((b[0] - a[0]) * rad / 2) ** 2 +
+      Math.cos(a[0] * rad) * Math.cos(b[0] * rad) * Math.sin((b[1] - a[1]) * rad / 2) ** 2;
+    return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(hav)));
+  }
+
+  function attendanceComparison(visit, maxAccuracy) {
+    const checkin = gpsPoint(visit.checkin_lat, visit.checkin_lng);
+    const checkout = gpsPoint(visit.checkout_lat, visit.checkout_lng);
+    const checkinAccuracy = gpsNumber(visit.checkin_accuracy);
+    const checkoutAccuracy = gpsNumber(visit.checkout_accuracy);
+    const start = Date.parse(visit.checkin_at);
+    const end = Date.parse(visit.checkout_at);
+    const elapsed = (end - start) / 60000;
+    const duration = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
+    const distance = checkin && checkout && visit.checkout_at ? gpsDistance(checkin, checkout) : null;
+    let review = 'near';
+    if (!visit.checkin_at) review = 'noCheckin';
+    else if (!visit.checkout_at) review = visit.attendance_status === 'CLOSED' ? 'invalidTime' : 'noCheckout';
+    else if (duration === null) review = 'invalidTime';
+    else if (!checkin || !checkout) review = 'noGps';
+    else if (!(checkinAccuracy > 0) || !(checkoutAccuracy > 0)) review = 'noAccuracy';
+    else if (Math.max(checkinAccuracy, checkoutAccuracy) > maxAccuracy) review = 'weakGps';
+    else if (distance > reviewDistance) review = 'far';
+    return { checkin, checkout, checkinAccuracy, checkoutAccuracy, start, end, duration, distance, review };
   }
 
   function leadingAnswers(rows, field) {
@@ -276,6 +339,57 @@
     return { visits, surveys, outlets };
   }
 
+  function insightRows(visits, surveys, outlets, priorities, allMarket, locationRows, qualifiedCount) {
+    const open = visits.filter((row) => row.status !== 'STORE_CLOSED');
+    const surveyed = new Set(surveys.map((row) => String(row.visit_id)));
+    const surveyedOpen = open.filter((row) => surveyed.has(String(row.visit_id))).length;
+    const far = locationRows.filter((row) => row.gps.review === 'far').length;
+    const comparable = far + locationRows.filter((row) => row.gps.review === 'near').length;
+    const missingPhotos = visits.filter((row) => !row.front || !row.inside).length;
+    function metric(focus, finding, count, base, action) {
+      return [focus, finding, count, base, base ? count / base : null, action];
+    }
+    function topAnswer(finding, field, action) {
+      const [names, votes] = leadingAnswers(surveys, field);
+      return ['Pasar', finding, votes, null, null, names ? names + ' · ' + action : 'Belum ada jawaban yang tercatat.'];
+    }
+    return [
+      metric('Operasional', 'Outlet dengan status Qualified terakhir', qualifiedCount, outlets.length, 'Basis mencakup semua outlet yang dikunjungi. Gunakan tab 05 untuk memulai follow-up.'),
+      metric('Operasional', 'Kunjungan toko tutup', visits.length - open.length, visits.length, 'Cek kembali hari dan jam operasional sebelum menjadwalkan ulang.'),
+      metric('Operasional', 'Cakupan survei kunjungan toko buka', surveyedOpen, open.length, 'Satu kunjungan dihitung sekali. Cek baris toko buka dengan ID survei kosong di tab 06.'),
+      metric('Peluang', 'Qualified, minat 4–5, dan belum stok TRW', priorities.filter((row) => row.stock === 'Tidak').length, priorities.length, 'Basisnya seluruh outlet prioritas di tab 05. Konfirmasi SKU dan ketersediaan barang.'),
+      metric('Peluang', 'Tidak stok TRW', allMarket[4] || 0, allMarket[7] || 0, 'Basisnya jawaban stok Ya / Tidak pada tab 03.'),
+      metric('Peluang', 'Minat beli 4–5', allMarket[10] || 0, allMarket[9] || 0, 'Basisnya jawaban minat 1–5 pada tab 03.'),
+      topAnswer('Merek pembanding teratas', 'competitor_brand', 'Gunakan sebagai acuan review positioning dan harga.'),
+      topAnswer('Hambatan berpindah teratas', 'barrier_switching', 'Tinjau hambatan ini sebelum menentukan materi follow-up.'),
+      topAnswer('SKU pilihan teratas', 'preferred_sku', 'Cek ketersediaan SKU sebelum sales follow-up.'),
+      metric('Anomali', 'Selisih Check In–Out di atas ' + reviewDistance + ' m', far, comparable, 'Filter Tinjau jarak pada tab 07. Cek kedua titik, akurasi, dan konteks kunjungannya.'),
+      metric('Anomali', 'Urutan atau waktu absensi perlu ditinjau', locationRows.filter((row) => row.gps.review === 'invalidTime').length, visits.length, 'Cek waktu Check In dan Check Out di tab 07.'),
+      metric('Operasional', 'Check Out belum tercatat', locationRows.filter((row) => row.gps.review === 'noCheckout').length,
+        locationRows.filter((row) => row.checkin_at).length, 'Basisnya kunjungan dengan Check In terhubung. Cek apakah Check Out masih aktif atau menunggu sync.'),
+      metric('Kualitas data', 'Pasangan GPS belum bisa divalidasi', visits.length - comparable, visits.length, 'Cek rincian status pada tab 07. Termasuk Check Out belum tercatat atau GPS tidak memadai.'),
+      metric('Kualitas data', 'Kunjungan kurang bukti foto outlet', missingPhotos, visits.length, 'Cek tautan foto depan dan dalam pada tab 04. Akses foto mengikuti izin Drive.')
+    ];
+  }
+
+  function fieldPerformance(locationRows, surveys) {
+    const surveyed = new Set(surveys.map((row) => String(row.visit_id)));
+    const groups = groupBy(locationRows, 'user_id');
+    return Array.from(groups, ([id, rows]) => {
+      const latest = rows[0];
+      const open = rows.filter((row) => row.status !== 'STORE_CLOSED');
+      const surveyedOpen = open.filter((row) => surveyed.has(String(row.visit_id))).length;
+      const unique = new Set(rows.map((row) => String(row.outlet_id || '')).filter(Boolean)).size;
+      const qualified = open.filter((row) => row.qualificationStatus === 'Qualified').length;
+      const unqualified = open.filter((row) => row.qualificationStatus === 'Tidak qualified').length;
+      const far = rows.filter((row) => row.gps.review === 'far').length;
+      const incomplete = rows.filter((row) => !row.front || !row.inside).length;
+      return [latest.fm_name || (id ? id : 'Petugas tidak tercatat'), [id, latest.field_role].filter(Boolean).join(' · '),
+        rows.length, unique, rows.length - open.length, open.length, surveyedOpen, open.length ? surveyedOpen / open.length : null,
+        qualified, unqualified, far, incomplete];
+    }).sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0], 'id'));
+  }
+
   async function build(data) {
     const ExcelJS = await loadExcel();
     const workbook = new ExcelJS.Workbook();
@@ -287,6 +401,9 @@
     const market = marketRows(surveys);
     const allMarket = market[0] || [];
     const qualifiedCount = outlets.filter((row) => row.qualifiedVisit.qualificationStatus === 'Qualified').length;
+    const maxAccuracy = Number(data.gps_max_accuracy) || 150;
+    const locationNote = data.gps_max_accuracy ? 'Sumber detail pada tab 03–07' : 'Data lokasi dan petugas memerlukan backend v1.6.17';
+    const locationRows = visits.map((row) => ({ ...row, gps: attendanceComparison(row, maxAccuracy) }));
     const total = data.targets;
     const summary = reportSheet(workbook, {
       name: '01 Ringkasan Program', title: 'TRW Field · Laporan Survei FM',
@@ -326,11 +443,11 @@
       columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 23], ['Area', 22], ['Alamat', 42], ...picColumns,
         ['Segmen', 22], ['Tipe outlet', 24], ['Kunjungan', 16, integer], ['Terakhir dikunjungi', 21, dateFormat],
         ['Kualifikasi', 22], ['Alasan kualifikasi', 38], ['Stok TRW', 18], ['Minat beli', 14, integer],
-        ['Tanggal survei terakhir', 24, dateFormat]],
+        ['Tanggal survei terakhir', 24, dateFormat], ['Google Maps Outlet', 24]],
       rows: outlets.map(({ id, latest, qualifiedVisit, latestSurvey, count, stock, score }) => [
         id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address, ...picCells(latest.outlet),
         qualifiedVisit.segment, qualifiedVisit.qualification.outlet_type || latest.outlet.type, count, excelDate(latest.visit_date),
-        qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date)
+        qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date), outletMaps(latest.outlet)
       ])
     });
 
@@ -357,9 +474,9 @@
       name: '04 Kunjungan dan Bukti', title: 'Kunjungan dan Bukti', subtitle: period + ' · Tautan foto mengikuti izin Drive',
       freeze: 3,
       columns: [...visitColumns, ['Status kunjungan', 20], ['Kualifikasi', 22], ['Tindakan POSM', 26],
-        ['Edukasi diberikan', 19], ...evidenceColumns],
+        ['Edukasi diberikan', 19], ...evidenceColumns, ['Google Maps Outlet', 24]],
       rows: visits.map((row) => [...visitCells(row), visitStatus(row), row.qualificationStatus, collect(row.posm, 'action'),
-        collect(row.education, 'education_done', yesNo), ...evidenceCells(row)])
+        collect(row.education, 'education_done', yesNo), ...evidenceCells(row), outletMaps(row.outlet)])
     });
 
     reportSheet(workbook, {
@@ -367,10 +484,10 @@
       freeze: 2,
       columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 22], ...picColumns, ['Kualifikasi', 22], ['Minat beli', 16, integer],
         ['Stok TRW', 19], ['SKU pilihan', 36], ['Tindak lanjut yang disarankan', 50], ['Penanggung jawab', 23],
-        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23]],
+        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23], ['Google Maps Outlet', 24]],
       rows: priorities.map(({ id, latest, qualifiedVisit, latestSurvey, stock, score, action }) => [
         id, latest.outlet.outlet_name, latest.outlet.city, ...picCells(latest.outlet), qualifiedVisit.qualificationStatus, score, stock,
-        latestSurvey.survey.preferred_sku, action, null, null, null
+        latestSurvey.survey.preferred_sku, action, null, null, null, outletMaps(latest.outlet)
       ]),
       empty: 'Belum ada outlet yang memenuhi kriteria prioritas pada periode ini.'
     });
@@ -392,7 +509,7 @@
         ['Minat beli 1–5', 18, integer], ['Hambatan berpindah', 36], ['Alasan hambatan', 40],
         ['Frekuensi restock', 23], ['SKU pilihan', 33], ['Awareness TRW', 22], ['Persepsi kualitas', 24], ['Persepsi harga', 24],
         ['Kebutuhan belum terpenuhi', 52], ['Insight & rekomendasi', 54]]],
-      ['Bukti', evidenceColumns]
+      ['Bukti', evidenceColumns], ['Lokasi', [['Google Maps Outlet', 24]]]
     ];
     const surveyedVisitIds = new Set(surveys.map((row) => String(row.visit_id)));
     const detailRows = [...surveys, ...visits.filter((row) => !surveyedVisitIds.has(String(row.visit_id)))]
@@ -417,10 +534,56 @@
           numeric(s.competitor_price), s.competitor_net_program, s.competitor_categories, s.trw_campaign_program,
           s.trw_purchase_source, intentScore(s.purchase_intent), s.barrier_switching, s.barrier_reason,
           s.restock_frequency, s.preferred_sku, s.brand_awareness, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
-          ...evidenceCells(row)];
+          ...evidenceCells(row), outletMaps(row.outlet)];
       }),
       empty: 'Tidak ada kunjungan FM pada periode ini.'
     });
+
+    const attendanceTime = new Intl.DateTimeFormat('sv-SE', {
+      dateStyle: 'short', timeStyle: 'medium', timeZone: data.timezone
+    });
+    const wib = (timestamp) => Number.isFinite(timestamp) ? attendanceTime.format(timestamp) : null;
+    reportSheet(workbook, {
+      name: '07 GPS Check In dan Out', title: 'Validasi GPS Check In dan Check Out',
+      subtitle: period + ' · Jarak garis lurus. Tinjau > ' + reviewDistance + ' m jika akurasi kedua titik ≤ ' + maxAccuracy + ' m.',
+      freeze: 3,
+      columns: [['Tanggal kunjungan', 20, dateFormat], ['Nama outlet', 30], ['ID kunjungan', 22], ['ID outlet', 20],
+        ['FM / petugas', 27], ['Status kunjungan', 18], ['Status GPS', 29], ['Jarak (m)', 16, '0.0'],
+        ['Durasi (menit)', 17, '0.0'], ['Google Maps Outlet', 24],
+        ['Check In (WIB)', 23], ['Latitude Check In', 20, gpsFormat], ['Longitude Check In', 21, gpsFormat],
+        ['Akurasi Check In (m)', 21, '0.0'], ['Google Maps Check In', 24],
+        ['Check Out (WIB)', 23], ['Latitude Check Out', 20, gpsFormat], ['Longitude Check Out', 21, gpsFormat],
+        ['Akurasi Check Out (m)', 21, '0.0'], ['Google Maps Check Out', 24]],
+      rows: locationRows.map((row) => {
+        const { checkin, checkout, checkinAccuracy, checkoutAccuracy, start, end, duration, distance, review } = row.gps;
+        return [excelDate(row.visit_date), row.outlet.outlet_name, row.visit_id, row.outlet_id, row.fm_name || row.user_id,
+          visitStatus(row), gpsReview[review], distance, duration, outletMaps(row.outlet),
+          wib(start), checkin?.[0], checkin?.[1], checkinAccuracy > 0 ? checkinAccuracy : null, mapsLink(checkin?.join(','), 'Buka titik Check In'),
+          wib(end), checkout?.[0], checkout?.[1], checkoutAccuracy > 0 ? checkoutAccuracy : null, mapsLink(checkout?.join(','), 'Buka titik Check Out')];
+      }),
+      empty: 'Tidak ada kunjungan FM pada periode ini.'
+    });
+
+    const insights = reportSheet(workbook, {
+      name: '08 Insight Client', title: 'Insight Client', subtitle: period + ' · ' + locationNote,
+      columns: [['Fokus', 29], ['Temuan', 36], ['Jumlah', 16, integer], ['Basis', 16, integer], ['Rasio', 16, percentage],
+        ['Tindak lanjut / cara baca', 56]],
+      rows: insightRows(visits, surveys, outlets, priorities, allMarket, locationRows, qualifiedCount), accent: true, filter: false
+    });
+    const performanceTitle = insights.lastRow.number + 2;
+    const performanceColumns = [['FM / petugas', 29], ['ID · Role', 36], ['Kunjungan', 16, integer], ['Outlet unik', 16, integer],
+      ['Toko tutup', 16, integer], ['Kunjungan toko buka (basis cakupan survei)', 56, integer],
+      ['Kunjungan buka disurvei', 22, integer], ['Cakupan survei', 18, percentage], ['Qualified', 16, integer],
+      ['Tidak qualified', 20, integer], ['Tinjau jarak', 18, integer], ['Bukti foto kurang', 21, integer]];
+    performanceColumns.forEach((column, index) => { insights.getColumn(index + 1).width = column[1]; });
+    insights.mergeCells(performanceTitle, 1, performanceTitle, performanceColumns.length);
+    const heading = insights.getCell(performanceTitle, 1);
+    heading.value = 'Performa FM per petugas · Kualifikasi dihitung per kunjungan';
+    heading.font = { name: 'Calibri', bold: true, color: { argb: colors.ink } };
+    heading.fill = tint(colors.accent);
+    heading.alignment = { vertical: 'middle', indent: 1 };
+    insights.getRow(performanceTitle).height = 24;
+    reportTable(insights, { columns: performanceColumns, rows: fieldPerformance(locationRows, surveys) }, performanceTitle + 1);
     return new Blob([await workbook.xlsx.writeBuffer()], { type: fileType });
   }
 
