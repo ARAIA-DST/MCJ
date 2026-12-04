@@ -390,6 +390,119 @@
     }).sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0], 'id'));
   }
 
+  function appendReportTable(sheet, title, columns, rows, empty) {
+    columns.forEach((column, index) => {
+      const destination = sheet.getColumn(index + 1);
+      destination.width = Math.max(destination.width || 0, column[1]);
+    });
+    const row = sheet.lastRow.number + 2;
+    sheet.mergeCells(row, 1, row, columns.length);
+    const heading = sheet.getCell(row, 1);
+    heading.value = title;
+    heading.font = { name: 'Calibri', bold: true, color: { argb: colors.ink } };
+    heading.fill = tint(colors.accent);
+    heading.alignment = { vertical: 'middle', indent: 1, wrapText: true };
+    sheet.getRow(row).height = 27;
+    reportTable(sheet, { columns, rows, empty }, row + 1);
+  }
+
+  const routeStatuses = {
+    reported: 'Laporan kunjungan tercatat', closed: 'Toko tutup · jadwalkan ulang', unreported: 'Check In tanpa laporan',
+    missing: 'Belum ada Check In atau laporan', today: 'Dijadwalkan hari ini', future: 'Jadwal mendatang', outside: 'Di luar rencana'
+  };
+
+  function writeRouteSheet(workbook, data, visits, period) {
+    const available = Array.isArray(data.route_plans) && data.route_as_of;
+    const key = (date, userId, outletId) => JSON.stringify([date, String(userId), String(outletId)]);
+    const visitIndex = new Map();
+    const routes = [];
+    if (available) {
+      const plans = new Map(data.route_plans.map((plan) => [key(plan.date, plan.user_id, plan.outlet_id), plan]));
+      visits.forEach((visit) => {
+        const id = key(visit.visit_date, visit.user_id, visit.outlet_id);
+        if (!visitIndex.has(id)) visitIndex.set(id, []);
+        visitIndex.get(id).push(visit);
+        if (!plans.has(id)) routes.push({ ...visit, date: visit.visit_date, state: 'outside', reports: [visit] });
+      });
+      plans.forEach((plan, id) => {
+        const reports = visitIndex.get(id) || [];
+        let state;
+        if (reports.some((visit) => visit.status !== 'STORE_CLOSED')) state = 'reported';
+        else if (reports.length) state = 'closed';
+        else if (plan.checked_in) state = 'unreported';
+        else if (plan.date < data.route_as_of) state = 'missing';
+        else state = plan.date === data.route_as_of ? 'today' : 'future';
+        routes.push({ ...plan, state, reports });
+      });
+    }
+    const routeSummary = Array.from(groupBy(routes, 'user_id'), ([id, items]) => {
+      const planned = items.filter((row) => row.state !== 'outside');
+      const due = planned.filter((row) => row.date < data.route_as_of);
+      const dueReached = due.filter((row) => row.state !== 'missing').length;
+      const count = (state) => planned.filter((row) => row.state === state).length;
+      return [items[0].fm_name || id || 'Petugas tidak tercatat', id, planned.length, due.length, dueReached,
+        due.length ? dueReached / due.length : null, count('missing'), count('closed'), count('unreported'),
+        count('today') + count('future'), items.length - planned.length];
+    }).sort((a, b) => a[0].localeCompare(b[0], 'id') || a[1].localeCompare(b[1]));
+    const sheet = reportSheet(workbook, {
+      name: '09 Rencana vs Realisasi', title: 'Rencana vs Realisasi Rute FM',
+      subtitle: period + (available ? ' · Basis jatuh tempo sebelum ' + data.route_as_of : ' · Data rencana rute memerlukan backend v1.6.18'),
+      columns: [['FM / petugas', 28], ['ID petugas', 20], ['Total rencana', 17, integer], ['Rencana jatuh tempo', 21, integer],
+        ['Dikunjungi dari yang jatuh tempo', 27, integer], ['Realisasi jatuh tempo', 22, percentage], ['Belum dikunjungi', 22, integer],
+        ['Toko tutup', 17, integer], ['Check In tanpa laporan', 25, integer], ['Hari ini / mendatang', 22, integer], ['Kunjungan di luar rencana', 25, integer]],
+      rows: routeSummary, filter: false, accent: true
+    });
+    const details = routes.sort((a, b) => a.date.localeCompare(b.date) ||
+      String(a.fm_name || a.user_id || '').localeCompare(String(b.fm_name || b.user_id || ''), 'id') ||
+      String(a.outlet.outlet_name || a.outlet_id || '').localeCompare(String(b.outlet.outlet_name || b.outlet_id || ''), 'id'));
+    appendReportTable(sheet, 'Detail rute · Toko tutup dan Check In tercatat dihitung sebagai dikunjungi',
+      [['FM / petugas', 28], ['ID petugas', 20], ['Tanggal (WIB)', 17, dateFormat], ['ID outlet', 21], ['Nama outlet', 32],
+        ['Kota', 22], ['Status realisasi', 34], ['Laporan', 17, integer], ['ID kunjungan', 26], ['Google Maps Outlet', 24]],
+      details.map((row) => [row.fm_name || row.user_id, row.user_id, excelDate(row.date), row.outlet_id, row.outlet.outlet_name,
+        row.outlet.city, routeStatuses[row.state], row.reports.length, row.reports.map((visit) => visit.visit_id).join('\n'), outletMaps(row.outlet)]),
+      'Tidak ada detail rute pada periode ini.');
+  }
+
+  function writeOpportunitySheet(workbook, outlets, period) {
+    const groups = new Map();
+    outlets.forEach((row) => {
+      const city = String(row.latest.outlet.city || '').trim() || 'Kota belum tercatat';
+      const segment = String(row.qualifiedVisit.segment || '').trim() || 'Segmen belum tercatat';
+      const key = JSON.stringify([city.toLowerCase(), segment.toLowerCase()]);
+      if (!groups.has(key)) groups.set(key, { city, segment, outlets: [] });
+      groups.get(key).outlets.push(row);
+    });
+    const details = [];
+    const results = Array.from(groups.values(), ({ city, segment, outlets }) => {
+      const assessed = outlets.filter((row) => ['Ya', 'Tidak'].includes(yesNo(row.qualifiedVisit.qualification.eligible)));
+      const interested = assessed.filter((row) => row.qualifiedVisit.qualificationStatus === 'Qualified' && row.score >= 4);
+      const available = interested.filter((row) => row.stock === 'Ya');
+      const noStock = interested.filter((row) => row.stock === 'Tidak');
+      const unconfirmed = interested.filter((row) => !['Ya', 'Tidak'].includes(row.stock));
+      const [sku, skuCount] = leadingAnswers(noStock.map((row) => row.latestSurvey), 'preferred_sku');
+      noStock.forEach((row) => details.push({ row, city, segment, action: 'Sales follow-up', priority: 0 }));
+      unconfirmed.forEach((row) => details.push({ row, city, segment, action: 'Verifikasi stok', priority: 1 }));
+      return [city, segment, outlets.length, outlets.filter((row) => row.latestSurvey).length, assessed.length,
+        interested.length, noStock.length, unconfirmed.length, available.length, sku || null, skuCount];
+    }).sort((a, b) => b[6] - a[6] || b[7] - a[7] || a[0].localeCompare(b[0], 'id') || a[1].localeCompare(b[1], 'id'));
+    const sheet = reportSheet(workbook, {
+      name: '10 Peluang TRW per Wilayah', title: 'Peluang TRW per Kota dan Segmen',
+      subtitle: period + ' · Outlet unik · Penilaian dan survei terbaru dalam periode',
+      columns: [['Kota', 24], ['Segmen', 24], ['Dikunjungi', 19, integer], ['Ada survei', 19, integer], ['Dinilai', 18, integer],
+        ['Qualified · minat 4–5', 24, integer], ['Belum stok TRW', 22, integer], ['Stok perlu verifikasi', 24, integer],
+        ['Sudah stok TRW', 22, integer], ['SKU teratas · belum stok', 35], ['Outlet memilih SKU teratas', 24, integer]],
+      rows: results, filter: false, accent: true
+    });
+    details.sort((a, b) => a.priority - b.priority || b.row.score - a.row.score || a.city.localeCompare(b.city, 'id') ||
+      String(a.row.latest.outlet.outlet_name || a.row.id).localeCompare(String(b.row.latest.outlet.outlet_name || b.row.id), 'id'));
+    appendReportTable(sheet, 'Daftar tindak lanjut · Outlet Qualified dengan minat beli 4–5',
+      [['Kota', 24], ['Segmen', 24], ['ID outlet', 19], ['Nama outlet', 32], ['Minat beli', 18, integer], ['Stok TRW', 24],
+        ['Tindak lanjut', 25], ['SKU pilihan', 29], ['Tanggal survei', 22, dateFormat], ['Google Maps Outlet', 35]],
+      details.map(({ row, city, segment, action }) => [city, segment, row.id, row.latest.outlet.outlet_name, row.score,
+        row.stock === 'Tidak' ? 'Tidak' : 'Belum diketahui', action, row.latestSurvey.survey.preferred_sku,
+        excelDate(row.latestSurvey.visit_date), outletMaps(row.latest.outlet)]), 'Belum ada outlet yang perlu sales follow-up atau verifikasi stok.');
+  }
+
   async function build(data) {
     const ExcelJS = await loadExcel();
     const workbook = new ExcelJS.Workbook();
@@ -584,6 +697,8 @@
     heading.alignment = { vertical: 'middle', indent: 1 };
     insights.getRow(performanceTitle).height = 24;
     reportTable(insights, { columns: performanceColumns, rows: fieldPerformance(locationRows, surveys) }, performanceTitle + 1);
+    writeRouteSheet(workbook, data, visits, period);
+    writeOpportunitySheet(workbook, outlets, period);
     return new Blob([await workbook.xlsx.writeBuffer()], { type: fileType });
   }
 

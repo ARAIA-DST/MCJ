@@ -1803,7 +1803,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.17</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.18</p>';
   }
 
   function usersPage() {
@@ -2420,7 +2420,7 @@
     }
     if (state.token !== token) return;
     if (!Array.isArray(data.visits)) throw new Error('Respons laporan belum lengkap. Coba lagi atau hubungi admin.');
-    if (!data.visits.length) throw new Error('Tidak ada kunjungan FM pada rentang tanggal ini.');
+    if (!data.visits.length && !data.route_plans?.length) throw new Error('Tidak ada kunjungan FM atau rencana rute pada rentang tanggal ini.');
     const workbook = await window.TRWClientReport.build(data);
     if (state.token !== token) return;
     downloadBlob('TRW_Laporan_Survei_FM_' + from + '_sd_' + to + '.xlsx', workbook);
