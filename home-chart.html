@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Funnel konversi</title>
+<style>
+html,body{width:100%;height:100%;margin:0;background:transparent}.chart{height:100%;position:relative}
+</style>
+</head>
+<body><div class="chart"><canvas aria-label="Funnel konversi outlet" role="img"></canvas></div>
+<script>
+'use strict';
+let chart,dataset;
+function draw() {
+  if(typeof Chart!=='function'||!dataset)return;
+  const {labels,counts}=dataset;
+  if(chart) {
+    chart.data.datasets[0].data=counts;
+    chart.update('none');
+  } else {
+    chart=new Chart(document.querySelector('canvas'),{
+      type:'bar',
+      data:{labels,datasets:[{data:counts,label:'Outlet',backgroundColor:['#F6D052','#1E1E1E','#9CA3AF','#F6D052'],
+        borderRadius:999,borderSkipped:false,barThickness:16}]},
+      options:{indexAxis:'y',animation:false,responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
+        scales:{x:{beginAtZero:true,grid:{display:false},ticks:{precision:0}},y:{grid:{display:false}}},elements:{line:{tension:.45}}}
+    });
+  }
+  window.parent.postMessage({type:'trw-chart-rendered'},'*');
+}
+window.addEventListener('message',(event)=>{
+  if(event.source!==window.parent)return;
+  const data=event.data;
+  if(data?.type!=='trw-funnel'||!Array.isArray(data.labels)||!Array.isArray(data.counts)||
+    data.labels.length!==4||data.counts.length!==4||!data.labels.every(label=>typeof label==='string'&&label.length<32)||
+    !data.counts.every(value=>Number.isInteger(value)&&value>=0))return;
+  dataset=data;
+  draw();
+});
+const loader=document.createElement('script');
+loader.src='https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.js';
+loader.referrerPolicy='no-referrer';
+loader.onload=draw;
+document.head.append(loader);
+</script></body></html>
