@@ -1,24 +1,24 @@
-const CACHE_NAME = 'trw-field-shell-v1.6.20';
+const CACHE_NAME = 'trw-field-shell-v1.6.21';
 // Match the versioned URLs in index.html so the first completed install works offline.
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=1.6.20',
-  './app.js?v=1.6.20',
-  './client-report.js?v=1.6.20',
-  './config.js?v=1.6.20',
-  './manifest.webmanifest?v=1.6.20',
-  './vendor/leaflet.css?v=1.6.20',
-  './vendor/leaflet.js?v=1.6.20',
+  './styles.css?v=1.6.21',
+  './app.js?v=1.6.21',
+  './client-report.js?v=1.6.21',
+  './config.js?v=1.6.21',
+  './manifest.webmanifest?v=1.6.21',
+  './vendor/leaflet.css?v=1.6.21',
+  './vendor/leaflet.js?v=1.6.21',
   './vendor/leaflet.markercluster-1.5.3.js',
   './fonts/plus-jakarta-sans-latin.woff2',
   './fonts/plus-jakarta-sans-latin-ext.woff2',
-  './icons/icon-192.png?v=1.6.20',
+  './icons/icon-192.png?v=1.6.21',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-96.png',
   './icons/trw-logo.png',
-  './icons/trw-icon.svg?v=1.6.20'
+  './icons/trw-icon.svg?v=1.6.21'
 ];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -29,7 +29,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin) return;
+  const executivePath = new URL('./executive/', self.registration.scope).pathname;
+  if (url.origin !== self.location.origin || url.pathname.startsWith(executivePath)) return;
   event.respondWith(fetch(event.request).then((response) => {
     if (response && response.status === 200) {
       const copy = response.clone();
