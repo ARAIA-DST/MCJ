@@ -11,6 +11,12 @@
   const BEAT_ASSIGNMENT_LIMIT = 20;
   const QUEUE_MAX_ITEMS = 150;
   const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
+  const FM_POSITION_INTERVAL = 5000;
+  const FM_POSITION_HEARTBEAT = 30000;
+  const FM_POSITION_STALE = 90000;
+  const DASHBOARD_METRIC_INTERVAL = 30000;
+  const dashboardTime = new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Asia/Jakarta' });
   const QUEUEABLE = new Set(['checkin','checkout','saveVisit','uploadEvidence','saveQualification','savePosm','saveEducation','saveSurvey','saveSpgSurvey','saveCompetitor','saveSpgActivation','saveInteraction','saveIssue']);
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -54,7 +60,9 @@
     syncing: false,
     online: navigator.onLine,
     message: '',
-    fmLocations: [],
+    fmLocations: null,
+    liveDashboardVisits: null,
+    liveMapUpdatedAt: '',
     sidebarCollapsed: localStorage.getItem('trw_sidebar_collapsed') === '1',
     drawerOpen: false
   };
@@ -63,44 +71,64 @@
   let dbPromise = null;
   const postWaiters = new Map();
 
-  
-  let fmLocationInterval = null;
+  let fmTracking = null;
   function startFmLocationTracking() {
-    if (!navigator.geolocation || !state.user || state.user.role !== 'FM') return;
-    if (fmLocationInterval) return;
+    if (fmTracking || !navigator.geolocation || !hasAPI() || !state.token || state.user?.role !== 'FM' ||
+        document.hidden || !navigator.onLine) return;
+    const tracking = { token: state.token, position: null, sentAt: 0, signature: '', pending: null, requesting: false };
+    const options = { enableHighAccuracy: false, maximumAge: 5000, timeout: 10000 };
+    fmTracking = tracking;
 
-    const sendLocation = (pos) => {
-      if (!pos || !pos.coords || !state.token) return;
-      const lat = Number(pos.coords.latitude.toFixed(6));
-      const lng = Number(pos.coords.longitude.toFixed(6));
-      const accuracy = Number(pos.coords.accuracy || 0);
-      const activeOutletId = (state.openAttendance && state.openAttendance.outlet_id) || '';
-      const status = state.openAttendance ? 'CHECKED_IN' : 'ONLINE';
-      
-      apiPost('updateFmLocation', {
-        lat: lat,
-        lng: lng,
-        accuracy: accuracy,
-        active_outlet_id: activeOutletId,
-        status: status
-      }, { allowQueue: false }).catch(() => {});
+    const accept = (position) => {
+      tracking.requesting = false;
+      if (fmTracking !== tracking) return;
+      tracking.position = position;
+      if (!tracking.sentAt) publish();
     };
-
-    navigator.geolocation.getCurrentPosition(sendLocation, () => {}, { enableHighAccuracy: true, timeout: 10000 });
-    fmLocationInterval = setInterval(() => {
-      if (!state.token || !state.user || state.user.role !== 'FM') {
-        stopFmLocationTracking();
+    const error = (failure) => { tracking.requesting = false; if (failure?.code === 1) tracking.denied = true; };
+    const publish = () => {
+      if (fmTracking !== tracking || tracking.token !== state.token || document.hidden || !navigator.onLine || tracking.pending || tracking.denied) return;
+      const now = Date.now();
+      const position = tracking.position;
+      if (!position || now - position.timestamp > FM_POSITION_HEARTBEAT) {
+        if (!tracking.requesting) {
+          tracking.requesting = true;
+          navigator.geolocation.getCurrentPosition(accept, error, options);
+        }
         return;
       }
-      navigator.geolocation.getCurrentPosition(sendLocation, () => {}, { enableHighAccuracy: true, timeout: 10000 });
-    }, 35000);
+      const { latitude, longitude, accuracy } = position.coords;
+      const lat = Number(latitude.toFixed(5));
+      const lng = Number(longitude.toFixed(5));
+      const status = state.openAttendance ? 'CHECKED_IN' : 'ONLINE';
+      const outletId = state.openAttendance?.outlet_id || '';
+      const signature = [lat, lng, status, outletId].join('|');
+      if (tracking.signature === signature && now - tracking.sentAt < FM_POSITION_HEARTBEAT) return;
+      tracking.sentAt = now;
+      tracking.signature = signature;
+      const controller = new AbortController();
+      tracking.pending = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      fetch(endpointWith({}), {
+        method: 'POST', mode: 'no-cors', credentials: 'omit', cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, signal: controller.signal,
+        body: JSON.stringify({ action: 'publishFmPosition', token: tracking.token, lat, lng, accuracy,
+          status, active_outlet_id: outletId })
+      }).catch(() => { tracking.signature = ''; }).finally(() => {
+        clearTimeout(timeout);
+        tracking.pending = null;
+      });
+    };
+    tracking.watchId = navigator.geolocation.watchPosition(accept, error, options);
+    tracking.timer = setInterval(publish, FM_POSITION_INTERVAL);
   }
 
   function stopFmLocationTracking() {
-    if (fmLocationInterval) {
-      clearInterval(fmLocationInterval);
-      fmLocationInterval = null;
-    }
+    if (!fmTracking) return;
+    navigator.geolocation.clearWatch(fmTracking.watchId);
+    clearInterval(fmTracking.timer);
+    fmTracking.pending?.abort();
+    fmTracking = null;
   }
 
   function readJson(text, fallback) { try { return text ? JSON.parse(text) : fallback; } catch (_) { return fallback; } }
@@ -108,6 +136,10 @@
   function uid(prefix) { return (prefix || 'ID') + '-' + (window.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g,'').slice(0,18).toUpperCase() : (Date.now().toString(36) + Math.random().toString(36).slice(2,10)).toUpperCase()); }
   function fmtDate(value) { if (!value) return '—'; const date = new Date(value); if (isNaN(date.getTime())) return String(value); return new Intl.DateTimeFormat('id-ID',{day:'2-digit',month:'short',year:'numeric',timeZone:'Asia/Jakarta'}).format(date); }
   function fmtDateTime(value) { if (!value) return '—'; const date = new Date(value); if (isNaN(date.getTime())) return String(value); return new Intl.DateTimeFormat('id-ID',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'Asia/Jakarta'}).format(date); }
+  function fmtDashboardTime(value) {
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? dashboardTime.format(timestamp) + ' WIB' : 'Belum tersedia';
+  }
   function fmtNum(value) { return new Intl.NumberFormat('id-ID').format(Number(value || 0)); }
   function localDate() {
     const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' })
@@ -705,6 +737,7 @@
     if (!state.token || !state.user) {
       renderedView = 'login';
       APP.innerHTML = loginPage();
+      syncDashboardPolling();
       return;
     }
     const view = state.page + (state.page === 'input' ? ':' + state.inputType : '');
@@ -734,6 +767,7 @@
     setupVisitConditionals();
     renderBeatPicker(true);
     initDashboardMap();
+    syncDashboardPolling();
     if (changed) window.scrollTo(0, 0);
     if (changed || headingFocused) $('.wrap h1')?.focus({ preventScroll: true });
     else if (focusedControl.id === 'outlet-search' && $('#outlet-search')) {
@@ -867,6 +901,8 @@
   }
 
   let currentLeafletMap = null;
+  const fmMapMarkers = new Map();
+  let mapOutletCount = 0;
   let currentMapFilter = 'all';
   let mapDirectory = { items: null, status: 'idle', pending: null };
   const MAP_FILTERS = [
@@ -882,13 +918,14 @@
   };
 
   function mapCardHtml(mapId = 'dashboard-map') {
-    const fmCount = (state.dashboard?.fmLocations || state.fmLocations).length;
+    const fmCount = dashboardFmPositions().length;
     return '<section class="card dashboard-map-card">' +
       '<div class="card-head"><div><h2>Peta outlet dan petugas FM</h2><p>Lokasi outlet, status survey, dan posisi terakhir petugas.</p></div>' +
-      '<span class="status-pill ' + (fmCount ? 'online">Pelacakan aktif' : '">Belum ada posisi FM') + '</span></div>' +
+      '<span class="status-pill map-fm-pill ' + (fmCount ? 'online">Posisi FM tersedia' : '">Belum ada posisi FM') + '</span></div>' +
       '<div class="filter-row" role="group" aria-label="Filter peta">' +
       MAP_FILTERS.map(([id, label]) => filterButton('map-filter', id, label, currentMapFilter === id)).join('') +
       '</div><p class="small muted map-data-status" role="status"></p>' +
+      (canAccessFmReports() ? '<p class="small muted map-data-status" data-live-map-time>' + esc(liveMapTimeLabel()) + '</p>' : '') +
       '<div id="' + mapId + '" class="dashboard-map-container" role="region" aria-label="Peta outlet dan petugas FM"></div>' +
       '<details class="map-unlocated" hidden><summary></summary><div></div></details></section>';
   }
@@ -1062,6 +1099,7 @@
   }
 
   function updateMapCard(points, visible, fmCount) {
+    mapOutletCount = points.length;
     const counts = {
       all: points.length + fmCount, fm: fmCount, qualified: points.filter((point) => point.qualified).length,
       surveyed: points.filter((point) => point.visit).length, prospect: points.filter((point) => point.prospect).length
@@ -1096,6 +1134,81 @@
     showMissing();
   }
 
+  function dashboardFmPositions() {
+    return state.fmLocations || state.dashboard?.fmLocations || [];
+  }
+
+  function liveMapTimeLabel() {
+    const stamp = state.liveMapUpdatedAt || state.dashboard?.updatedAt;
+    const hint = navigator.onLine ? '' : 'Offline · ';
+    return hint + 'Peta diperbarui ' + fmtDashboardTime(stamp);
+  }
+
+  function fmPositionIsStale(fm) {
+    const at = Date.parse(fm.updated_at);
+    return !Number.isFinite(at) || Date.now() - at > FM_POSITION_STALE;
+  }
+
+  function updateFmMapStatus(positions) {
+    const pill = $('.map-fm-pill');
+    if (!pill) return;
+    const fresh = navigator.onLine && positions.some((fm) => !fmPositionIsStale(fm));
+    pill.classList.toggle('online', fresh);
+    pill.textContent = fresh ? 'Posisi FM tersedia' : positions.length ? 'Posisi terakhir FM' : 'Belum ada posisi FM';
+    const fmButton = $('[data-act="map-filter"][data-filter="fm"]');
+    const allButton = $('[data-act="map-filter"][data-filter="all"]');
+    fmButton.textContent = 'Petugas FM (' + fmtNum(positions.length) + ')';
+    allButton.textContent = 'Semua (' + fmtNum(mapOutletCount + positions.length) + ')';
+    const time = $('[data-live-map-time]');
+    if (time) time.textContent = liveMapTimeLabel();
+  }
+
+  function fmPopup(fm, coords) {
+    const checkedIn = fm.status === 'CHECKED_IN';
+    const stale = !navigator.onLine || fmPositionIsStale(fm);
+    const badge = stale ? 'POSISI TERAKHIR' : checkedIn ? 'SEDANG KUNJUNGAN' : 'ONLINE / DI JALAN';
+    const outlet = fm.active_outlet_name || (fm.active_outlet_id && (outletName(fm.active_outlet_id) || fm.active_outlet_id));
+    const url = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(coords.join(','));
+    return '<div class="map-popup-content"><div class="map-popup-tags"><span class="map-popup-tag live">Petugas FM</span>' +
+      '<span class="map-popup-tag ' + (stale ? 'yellow' : checkedIn ? 'green' : 'live') + '">' + badge + '</span></div>' +
+      '<div class="map-popup-title">' + esc(fm.full_name || fm.username) + '</div>' +
+      '<div class="map-popup-meta">Role: ' + esc(roleName(fm.role || 'FM')) + '</div>' +
+      (outlet ? '<p class="map-popup-meta">Outlet: ' + esc(outlet) + '</p>' : '') +
+      '<div class="map-popup-meta">Pembaruan: ' + esc(fmtDashboardTime(fm.updated_at)) + (fm.accuracy ? ' (Akurasi: ±' + Math.round(fm.accuracy) + 'm)' : '') + '</div>' +
+      '<a href="' + url + '" target="_blank" rel="noopener" class="map-popup-link">Buka Lokasi di Google Maps</a></div>';
+  }
+
+  function updateFmMapMarkers(bounds) {
+    const positions = dashboardFmPositions();
+    updateFmMapStatus(positions);
+    if (!currentLeafletMap || !['all', 'fm'].includes(currentMapFilter)) return;
+    const visible = new Set();
+    positions.forEach((fm) => {
+      const coords = coordinatePair(fm);
+      const id = String(fm.user_id || '');
+      if (!id || !coords) return;
+      visible.add(id);
+      const existing = fmMapMarkers.get(id);
+      const popup = fmPopup(fm, coords);
+      if (existing) {
+        const current = existing.getLatLng();
+        if (current.lat !== coords[0] || current.lng !== coords[1]) existing.setLatLng(coords);
+        if (existing.getPopup().getContent() !== popup) existing.setPopupContent(popup);
+      } else {
+        const title = fm.full_name || fm.username || 'Petugas FM';
+        const icon = L.divIcon({ className: 'map-custom-marker', iconSize: [34, 34], iconAnchor: [17, 34], popupAnchor: [0, -32],
+          html: '<div class="fm-marker-avatar">' + esc(title.trim().charAt(0).toUpperCase()) + '</div>' });
+        const marker = L.marker(coords, { icon, zIndexOffset: 1000, title, alt: 'Petugas FM' }).bindPopup(popup, { autoPan: false });
+        marker.addTo(currentLeafletMap);
+        fmMapMarkers.set(id, marker);
+      }
+      if (bounds) bounds.push(coords);
+    });
+    fmMapMarkers.forEach((marker, id) => {
+      if (!visible.has(id)) { marker.remove(); fmMapMarkers.delete(id); }
+    });
+  }
+
   function initDashboardMap(mapId) {
     const targetId = mapId || (state.user?.role === 'CLIENT' ? 'dashboard-map-client' : 'dashboard-map');
     const container = document.getElementById(targetId);
@@ -1104,6 +1217,7 @@
       currentLeafletMap.remove();
       currentLeafletMap = null;
     }
+    fmMapMarkers.clear();
     if (!container || typeof L === 'undefined') return;
 
     const map = L.map(container, { scrollWheelZoom: false, zoomAnimation: false }).setView([-6.2088, 106.8456], 11);
@@ -1118,46 +1232,13 @@
     const visible = currentMapFilter === 'fm' ? [] : points.filter((point) => currentMapFilter === 'all' ||
       (currentMapFilter === 'qualified' && point.qualified) || (currentMapFilter === 'surveyed' && point.visit) ||
       (currentMapFilter === 'prospect' && point.prospect));
-    const fmLocations = state.dashboard?.fmLocations || state.fmLocations;
+    const fmLocations = dashboardFmPositions();
     const bounds = [];
     updateMapCard(points, visible, fmLocations.length);
     showMapOutlets(map, visible, bounds);
     loadMapDirectory();
 
-    // Render FM Live Markers when filter is 'all' or 'fm'
-    if (currentMapFilter === 'all' || currentMapFilter === 'fm') {
-      fmLocations.forEach((fm) => {
-        const lat = Number(fm.lat || 0);
-        const lng = Number(fm.lng || 0);
-        if (!lat || !lng || isNaN(lat) || isNaN(lng)) return;
-
-        const isCheckedIn = fm.status === 'CHECKED_IN';
-        const initial = (fm.full_name || fm.username || 'FM').trim().charAt(0).toUpperCase();
-
-        const fmIcon = L.divIcon({
-          className: 'map-custom-marker',
-          html: '<div class="fm-marker-avatar">' + esc(initial) + '</div>',
-          iconSize: [34, 34],
-          iconAnchor: [17, 34],
-          popupAnchor: [0, -32]
-        });
-
-        const statusTag = isCheckedIn ? '<span class="map-popup-tag green">SEDANG KUNJUNGAN</span>' : '<span class="map-popup-tag live">ONLINE / DI JALAN</span>';
-        const mapsUrl = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(lat + ',' + lng);
-
-        const fmPopupHtml = '<div class="map-popup-content">' +
-          '<div class="map-popup-tags"><span class="map-popup-tag live">Petugas FM</span>' + statusTag + '</div>' +
-          '<div class="map-popup-title">' + esc(fm.full_name || fm.username) + '</div>' +
-          '<div class="map-popup-meta">Role: ' + esc(roleName(fm.role || 'FM')) + '</div>' +
-          (fm.active_outlet_name ? '<p class="map-popup-meta">Sedang di outlet: ' + esc(fm.active_outlet_name) + '</p>' : '') +
-          '<div class="map-popup-meta">Pembaruan: ' + esc(fmtDateTime(fm.updated_at)) + (fm.accuracy ? ' (Akurasi: ±' + Math.round(fm.accuracy) + 'm)' : '') + '</div>' +
-          '<a href="' + mapsUrl + '" target="_blank" rel="noopener" class="map-popup-link">Buka Lokasi di Google Maps</a>' +
-        '</div>';
-
-        L.marker([lat, lng], { icon: fmIcon, zIndexOffset: 1000, title: fm.full_name || fm.username || 'Petugas FM', alt: 'Petugas FM' }).bindPopup(fmPopupHtml).addTo(map);
-        bounds.push([lat, lng]);
-      });
-    }
+    updateFmMapMarkers(bounds);
 
     if (bounds.length) {
       try { map.fitBounds(bounds, { padding: [35, 35], maxZoom: 14 }); } catch (_) {}
@@ -1168,11 +1249,17 @@
     }, 250);
   }
 
+  function adminScorecards() {
+    const m = (state.dashboard && state.dashboard.metrics) || {};
+    const targets = (state.dashboard && state.dashboard.targets) || { prospects:250, uniqueOutlets:180, fmVisits:360, spgDays:72, interactions:1080 };
+    return metricCard('Prospect', m.prospectCount, targets.prospects) + metricCard('Outlet qualified', m.qualifiedUnique, targets.uniqueOutlets) +
+      metricCard('Kunjungan FM', m.fmVisits, targets.fmVisits) + metricCard('Hari aktivasi SPG', m.spgDays, targets.spgDays) +
+      metricCard('Interaksi konsumen', m.interactions, targets.interactions) + metricCard('Kendala terbuka', m.openIssues, null, 'Perlu tindak lanjut');
+  }
+
   function homePage() {
     if (state.user && state.user.role === 'CLIENT') return clientHomePage();
     if (state.user && state.user.role === 'FM') return fmHomePage();
-    const m = (state.dashboard && state.dashboard.metrics) || {};
-    const targets = (state.dashboard && state.dashboard.targets) || { prospects:250, uniqueOutlets:180, fmVisits:360, spgDays:72, interactions:1080 };
     const open = state.openAttendance;
     const attendance = '<section class="card attendance-card"><div class="card-head"><h2>Kehadiran</h2>' +
       '<span class="tag ' + (open ? 'green">Check In aktif' : 'gray">Belum Check In') + '</span></div>' +
@@ -1185,10 +1272,10 @@
     actions += '<button class="action-tile" data-act="nav" data-page="reports"><strong>Lihat laporan</strong><small>Rekap periode dan aktivitas terbaru.</small></button>';
     if (state.user.role === 'SPG') actions += '<button class="action-tile" data-act="start-input"><strong>Aktivasi SPG</strong><small>Catat aktivasi di outlet qualified.</small></button><button class="action-tile" data-act="select-form" data-form-type="interaction"><strong>Interaksi konsumen</strong><small>Catat minat beli dan lead.</small></button>';
     const quick = '<section class="card"><h2>Aksi cepat</h2><div class="action-grid">' + actions + '</div></section>';
-    const kpis = '<section class="card"><div class="card-head"><div><h2>Progres program</h2><p>Realisasi terhadap target program.</p></div></div><div class="grid grid-3 metric-grid">' +
-      metricCard('Prospect', m.prospectCount, targets.prospects) + metricCard('Outlet qualified', m.qualifiedUnique, targets.uniqueOutlets) +
-      metricCard('Kunjungan FM', m.fmVisits, targets.fmVisits) + metricCard('Hari aktivasi SPG', m.spgDays, targets.spgDays) +
-      metricCard('Interaksi konsumen', m.interactions, targets.interactions) + metricCard('Kendala terbuka', m.openIssues, null, 'Perlu tindak lanjut') + '</div></section>';
+    const kpis = '<section class="card"><div class="card-head"><div><h2>Progres program</h2><p>Realisasi terhadap target program.</p></div>' +
+      (canAccessFmReports() ? '<span class="client-updated-label">Survei FM tersimpan <strong data-live-survey-count>' + liveSurveyCount() +
+        '</strong><small data-live-summary-time>' + esc(fmtDashboardTime(state.dashboard?.updatedAt)) + '</small></span>' : '') +
+      '</div><div class="grid grid-3 metric-grid" data-live-admin-kpis>' + adminScorecards() + '</div></section>';
     const notes = '<section class="card operating-notes"><h2>Standar program</h2>' +
       '<div class="report-row"><strong>Bukti kunjungan</strong><p>Sertakan foto dan lokasi saat Check In/Out. Lengkapi bukti outlet sebelum kualifikasi.</p></div>' +
       '<div class="report-row"><strong>Aktivasi SPG</strong><p>Aktivasi hanya dapat disimpan untuk outlet qualified yang memiliki bukti.</p></div>' +
@@ -1274,13 +1361,11 @@
       routeContent + '</section></div>';
   }
 
-  function clientHomePage() {
+  function clientScorecards() {
     const dashboard = state.dashboard;
     const m = (dashboard && dashboard.metrics) || {};
     const targets = (dashboard && dashboard.targets) || { prospects: 250, uniqueOutlets: 180, fmVisits: 360, spgDays: 72, interactions: 1080 };
     const ready = Boolean(dashboard && dashboard.metrics);
-    const updated = dashboard && dashboard.updatedAt ? fmtDateTime(dashboard.updatedAt) : 'Belum tersedia';
-    const issueCount = Number(m.openIssues || 0);
     const scorecard = [
       ['Database prospect', m.prospectCount, targets.prospects, 'Basis outlet yang dihimpun'],
       ['Outlet unik dikunjungi', m.uniqueVisited, targets.uniqueOutlets, 'Cakupan outlet yang sudah dikunjungi'],
@@ -1289,7 +1374,7 @@
       ['SPG activation days', m.spgDays, targets.spgDays, 'Hari aktivasi SPG'],
       ['End-user interactions', m.interactions, targets.interactions, 'Interaksi konsumen tercatat']
     ];
-    const scorecardHtml = ready ? scorecard.map(([label, actual, target, note]) => {
+    return ready ? scorecard.map(([label, actual, target, note]) => {
       const value = Number(actual || 0);
       const goal = Number(target || 0);
       const progress = goal > 0 ? Math.round(value / goal * 100) : null;
@@ -1297,9 +1382,11 @@
       const progressHtml = progress === null ? '' : '<div class="client-score-track"><span style="width:' + width + '%"></span></div><div class="client-score-meta"><span>' + progress + '% dari target</span><span>' + (value >= goal ? 'Target tercapai' : 'Dalam progress') + '</span></div>';
       return '<div class="client-score-row"><div class="client-score-main"><div><strong>' + esc(label) + '</strong><small>' + esc(note) + '</small></div><div class="client-score-numbers"><strong>' + fmtNum(value) + '</strong>' + (goal ? '<span> / ' + fmtNum(goal) + '</span>' : '') + '</div></div>' + progressHtml + '</div>';
     }).join('') : '<div class="client-data-state"><strong>Ringkasan belum tersedia</strong><p>Data KPI akan tampil setelah dashboard berhasil dimuat.</p></div>';
+  }
 
-    const visits = ((state.reports && state.reports.visits) || []).slice(0, 5);
-    const activityHtml = visits.length ? visits.map((row) => {
+  function clientRecentActivities() {
+    const visits = (state.liveDashboardVisits || state.reports?.visits || []).slice(0, 5);
+    return visits.length ? visits.map((row) => {
       const when = row.visit_date || row.work_date || row.date || row.created_at || row.checkin_at;
       const outlet = outletName(row.outlet_id) || row.outlet_name || row.outlet_id || 'Outlet';
       const person = row.user_name || userName(row.user_id) || 'Tim lapangan';
@@ -1307,19 +1394,29 @@
       return '<div class="client-activity-row"><div class="client-activity-copy"><strong>' + esc(outlet) + '</strong><small>' + esc(person) + ' · ' + esc(fmtDateTime(when)) + '</small>' +
         '<span class="client-activity-status">' + esc(status) + '</span></div>' + visitDetailButton(row.visit_id) + '</div>';
     }).join('') : '<div class="client-data-state"><strong>Belum ada aktivitas untuk ditampilkan</strong><p>Aktivitas kunjungan terbaru akan muncul di bagian ini setelah tersimpan.</p></div>';
+  }
 
+  function liveSurveyCount() {
+    const count = state.dashboard?.metrics?.surveys;
+    return count == null ? '—' : fmtNum(count);
+  }
+
+  function clientHomePage() {
+    const ready = Boolean(state.dashboard?.metrics);
+    const issueCount = Number(state.dashboard?.metrics?.openIssues || 0);
     const issuePanel = ready
       ? '<div class="notice ' + (issueCount ? 'warning' : 'success') + '"><strong>' +
         (issueCount ? fmtNum(issueCount) + ' kendala terbuka' : 'Tidak ada kendala terbuka') + '</strong></div>'
       : '<div class="empty-state compact">Status tindak lanjut belum tersedia.</div>';
 
-    return pageHead('Ringkasan program', 'Capaian, lokasi, dan aktivitas tim lapangan.', '<span class="client-updated-label">Pembaruan data <strong>' + esc(updated) + '</strong></span>') +
+    return pageHead('Ringkasan program', 'Capaian, lokasi, dan aktivitas tim lapangan.', '<span class="client-updated-label">Pembaruan data <strong data-live-summary-time>' + esc(fmtDashboardTime(state.dashboard?.updatedAt)) + '</strong></span>') +
       '<div class="client-dashboard-grid">' +
-        '<section class="card client-scorecard"><h2>Pencapaian terhadap target</h2>' + scorecardHtml + '</section>' +
+        '<section class="card client-scorecard"><h2>Pencapaian terhadap target</h2><p class="small muted">Survei FM tersimpan <strong data-live-survey-count>' + liveSurveyCount() +
+        '</strong></p><div data-live-client-kpis>' + clientScorecards() + '</div></section>' +
         '<aside class="client-side-column"><section class="card client-health-card"><h2>Tindak lanjut</h2>' + issuePanel +
         '<div class="row"><button class="btn btn-plain" data-act="nav" data-page="reports">Buka laporan program</button>' +
         visitReviewLink('followup', 'Lihat prioritas sales') + '</div></section>' +
-        '<section class="card client-activity-card"><h2>Aktivitas terbaru</h2>' + activityHtml +
+        '<section class="card client-activity-card"><h2>Aktivitas terbaru</h2><div data-live-client-activity>' + clientRecentActivities() + '</div>' +
         visitReviewLink() + '</section></aside>' +
       '</div>' + mapCardHtml('dashboard-map-client') +
       '<div class="row client-detail-actions"><button class="btn btn-plain" data-act="nav" data-page="outlets">Lihat outlet</button><button class="btn btn-plain" data-act="nav" data-page="reports">Lihat laporan & evidence</button></div>';
@@ -1621,6 +1718,83 @@
     return ['ADMIN', 'CLIENT'].includes(state.user?.role);
   }
 
+  let dashboardPolling = null;
+
+  function syncDashboardPolling() {
+    const active = state.page === 'home' && canAccessFmReports() && state.token && navigator.onLine && !document.hidden && hasAPI();
+    if (dashboardPolling && (!active || dashboardPolling.token !== state.token)) {
+      clearInterval(dashboardPolling.timer);
+      dashboardPolling = null;
+    }
+    if (!active || dashboardPolling) return;
+    const scope = { token: state.token, nextSummary: 0, nextMap: 0, mapPending: false, summaryPending: false };
+    dashboardPolling = scope;
+    scope.timer = setInterval(() => pollDashboard(scope), FM_POSITION_INTERVAL);
+    pollDashboard(scope);
+  }
+
+  function pollDashboard(scope) {
+    const current = () => dashboardPolling === scope && scope.token === state.token && state.page === 'home' &&
+      canAccessFmReports() && navigator.onLine && !document.hidden;
+    if (!current()) return;
+    const now = Date.now();
+    if (!scope.mapPending && now >= scope.nextMap) {
+      scope.mapPending = true;
+      apiGet('liveFmPositions', {}, { timeout: 9000 }).then((data) => {
+        if (!current() || !Array.isArray(data.items)) return;
+        state.fmLocations = data.items;
+        state.liveMapUpdatedAt = data.updatedAt;
+        updateFmMapMarkers();
+      }).catch((error) => {
+        if (current() && handleLiveSessionError(error)) return;
+        scope.nextMap = Date.now() + 10000;
+        if (/Permintaan data tidak dikenali/i.test(error.message)) scope.nextMap = Infinity;
+        if (current()) updateFmMapMarkers();
+      }).finally(() => { scope.mapPending = false; });
+    }
+    if (!scope.summaryPending && now >= scope.nextSummary) {
+      scope.nextSummary = now + DASHBOARD_METRIC_INTERVAL;
+      scope.summaryPending = true;
+      apiGet('liveDashboard', {}, { timeout: 12000 }).then((data) => {
+        if (!current() || !data.metrics || !Array.isArray(data.recentVisits)) return;
+        if (state.dashboard?.updatedAt && Date.parse(state.dashboard.updatedAt) > Date.parse(data.updatedAt)) return;
+        state.dashboard = { ...state.dashboard, updatedAt: data.updatedAt, metrics: { ...state.dashboard?.metrics, ...data.metrics } };
+        state.liveDashboardVisits = data.recentVisits;
+        updateLiveSummary();
+      }).catch((error) => {
+        if (current() && handleLiveSessionError(error)) return;
+        if (/Permintaan data tidak dikenali/i.test(error.message)) scope.nextSummary = Infinity;
+      }).finally(() => { scope.summaryPending = false; });
+    }
+  }
+
+  function handleLiveSessionError(error) {
+    if (!/Sesi berakhir|Sesi tidak ditemukan|Akun tidak aktif/i.test(error.message || '')) return false;
+    signOutLocal();
+    toast('Sesi berakhir. Login kembali.', 'bad');
+    return true;
+  }
+
+  function updateLiveSummary() {
+    const survey = $('[data-live-survey-count]');
+    if (survey) survey.textContent = liveSurveyCount();
+    const time = $('[data-live-summary-time]');
+    if (time) time.textContent = fmtDashboardTime(state.dashboard.updatedAt);
+    const admin = $('[data-live-admin-kpis]');
+    if (admin) admin.innerHTML = adminScorecards();
+    const client = $('[data-live-client-kpis]');
+    if (client) client.innerHTML = clientScorecards();
+    const activity = $('[data-live-client-activity]');
+    if (activity && !activity.contains(document.activeElement)) activity.innerHTML = clientRecentActivities();
+  }
+
+  function syncLiveVisibility() {
+    if (document.hidden || !navigator.onLine) stopFmLocationTracking();
+    else startFmLocationTracking();
+    syncDashboardPolling();
+    if (!navigator.onLine && state.page === 'home') updateFmMapMarkers();
+  }
+
   function visitReviewLink(filter = 'all', label = 'Tinjau kunjungan FM') {
     return '<button type="button" class="btn btn-plain" data-act="open-visit-review" data-filter="' + esc(filter) + '">' + esc(label) + '</button>';
   }
@@ -1803,7 +1977,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.18</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.19</p>';
   }
 
   function usersPage() {
@@ -2301,7 +2475,15 @@
 
       await Promise.all([metaPut('dashboard', dashboard), metaPut('outlets', outlets.items || []), metaPut('reports', reports), metaPut('attendance', attendance)]);
       if (fmRoute) await metaPut('fmRoute', fmRoute);
-      state.dashboard = dashboard; state.outletList = outlets.items || []; state.reports = reports; state.attendance = attendance;
+      if (!state.dashboard?.updatedAt || Date.parse(dashboard.updatedAt) >= Date.parse(state.dashboard.updatedAt)) {
+        state.dashboard = dashboard;
+        state.liveDashboardVisits = null;
+      } else {
+        const { qualifiedUnique, uniqueVisited, fmVisits, surveys } = state.dashboard.metrics;
+        state.dashboard = { ...dashboard, updatedAt: state.dashboard.updatedAt,
+          metrics: { ...dashboard.metrics, qualifiedUnique, uniqueVisited, fmVisits, surveys } };
+      }
+      state.outletList = outlets.items || []; state.reports = reports; state.attendance = attendance;
       if (fmRoute) state.fmRoute = fmRoute;
       const queue = await queueAll();
       const pendingCheckouts = new Set(queue.filter((i) => i.action === 'checkout').map((i) => i.payload.attendance_id));
@@ -2330,9 +2512,14 @@
     $('.visit-read-dialog')?.close();
     state.visitReview = { filters: {}, offset: 0, data: null, loading: false, error: '' };
     state.clientExportRange = null;
+    state.dashboard = null;
+    state.fmLocations = null;
+    state.liveMapUpdatedAt = '';
+    state.liveDashboardVisits = null;
     currentLeafletMap?.stop();
     currentLeafletMap?.remove();
     currentLeafletMap = null;
+    fmMapMarkers.clear();
     currentMapFilter = 'all';
     mapDirectory = { items: null, status: 'idle', pending: null };
     clearTimeout(outletSearchTimer);
@@ -3149,6 +3336,9 @@
   });
 
   document.addEventListener('submit', handleSubmit);
+  document.addEventListener('visibilitychange', syncLiveVisibility);
+  window.addEventListener('online', syncLiveVisibility);
+  window.addEventListener('offline', syncLiveVisibility);
   document.addEventListener('change', async (event) => {
     const input = event.target;
     if (input.id === 'beat-city-filter') {

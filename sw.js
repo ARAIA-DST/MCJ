@@ -1,22 +1,22 @@
-const CACHE_NAME = 'trw-field-shell-v1.6.18';
+const CACHE_NAME = 'trw-field-shell-v1.6.19';
 // Match the versioned URLs in index.html so the first completed install works offline.
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=1.6.18',
-  './app.js?v=1.6.18',
-  './client-report.js?v=1.6.18',
-  './config.js?v=1.6.18',
-  './manifest.webmanifest?v=1.6.18',
-  './vendor/leaflet.css?v=1.6.18',
-  './vendor/leaflet.js?v=1.6.18',
+  './styles.css?v=1.6.19',
+  './app.js?v=1.6.19',
+  './client-report.js?v=1.6.19',
+  './config.js?v=1.6.19',
+  './manifest.webmanifest?v=1.6.19',
+  './vendor/leaflet.css?v=1.6.19',
+  './vendor/leaflet.js?v=1.6.19',
   './vendor/leaflet.markercluster-1.5.3.js',
-  './icons/icon-192.png?v=1.6.18',
+  './icons/icon-192.png?v=1.6.19',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-96.png',
   './icons/trw-logo.png',
-  './icons/trw-icon.svg?v=1.6.18'
+  './icons/trw-icon.svg?v=1.6.19'
 ];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
