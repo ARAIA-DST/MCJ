@@ -625,22 +625,23 @@
     const active = state.page === page || (page === 'reports' && state.page === 'visitReview') || (page === 'home' && ['input', 'nooForm'].includes(state.page)) || (page === 'more' && ['more','users','beatplan','createOutlet'].includes(state.page));
     return '<button class="nav-btn ' + (active ? 'active' : '') + '" data-act="nav" data-page="' + page + '" aria-current="' + (active ? 'page' : 'false') + '"><span class="nav-icon" aria-hidden="true">' + navIcon(page) + '</span><span class="nav-label">' + esc(label) + '</span></button>';
   }
-  function sidebarLink(page, label, iconKey, matchPages) {
+  function sidebarLink(page, label, iconKey, matchPages, pillLabel = label) {
     const active = (matchPages || [page]).includes(state.page);
     return '<button class="sidebar-link ' + (active ? 'active' : '') + '" data-act="nav" data-page="' + page + '" title="' + esc(label) + '" aria-label="' + esc(label) + '" aria-current="' + (active ? 'page' : 'false') + '">' +
       '<span class="nav-icon" aria-hidden="true">' + navIcon(iconKey || page) + '</span>' +
-      '<span class="sidebar-link-text">' + esc(label) + '</span>' +
+      '<span class="sidebar-link-text">' + esc(pillLabel) + '</span>' +
     '</button>';
   }
   function loginPage() {
-    return '<main class="login-wrap"><div class="login-card"><div class="brand-line">' +
+    return '<main class="login-wrap"><div class="login-layout"><section class="bento-dark login-identity"><div class="brand-line">' +
       '<img src="icons/trw-logo.png" alt="TRW" class="brand-logo-img"><div><strong>TRW Field</strong><span>Direct-to-Retailer</span></div></div>' +
+      '</section><div class="login-card">' +
       '<h1>Masuk ke TRW Field</h1><p class="subhead">Gunakan akun yang diberikan administrator.</p>' +
       '<form data-form="login" autocomplete="on">' +
       field('username', 'Username', 'text', { required: true, autocomplete: 'username' }) +
       field('password', 'Password', 'password', { required: true, autocomplete: 'current-password' }) +
       '<button class="btn btn-primary btn-block" type="submit">Masuk</button></form>' +
-      '<p class="login-note">Kehadiran dicatat secara terpisah melalui Check In.</p></div></main>';
+      '<p class="login-note">Kehadiran dicatat secara terpisah melalui Check In.</p></div></div></main>';
   }
   function shell(content) {
     const user = state.user || {};
@@ -651,18 +652,18 @@
 
     let sidebarNav =
       sidebarLink('home', 'Beranda', 'home', ['home', 'nooForm', 'input']) +
-      sidebarLink('outlets', 'Outlet & Prospect', 'outlets') +
-      sidebarLink('reports', 'Laporan & Evidence', 'reports', ['reports', 'visitReview']);
+      sidebarLink('outlets', 'Outlet & Prospect', 'outlets', undefined, 'Outlet') +
+      sidebarLink('reports', 'Laporan & Evidence', 'reports', ['reports', 'visitReview'], 'Laporan');
 
     if (['ADMIN', 'PM', 'TL'].includes(role)) {
       sidebarNav += '<div class="sidebar-section-label">Operasional</div>' +
-        sidebarLink('beatplan', 'Rencana Kunjungan', 'beatplan') +
-        sidebarLink('createOutlet', 'Tambah Outlet', 'createOutlet');
+        sidebarLink('beatplan', 'Rencana Kunjungan', 'beatplan', undefined, 'Rute') +
+        sidebarLink('createOutlet', 'Tambah Outlet', 'createOutlet', undefined, 'Outlet baru');
     }
     if (role === 'ADMIN') {
-      sidebarNav += sidebarLink('users', 'Manajemen User', 'users');
+      sidebarNav += sidebarLink('users', 'Manajemen User', 'users', undefined, 'User');
     }
-    sidebarNav += sidebarLink('more', 'Pengaturan & Alat', 'more');
+    sidebarNav += sidebarLink('more', 'Pengaturan & Alat', 'more', undefined, 'Pengaturan');
 
     const collapseIcon = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>';
     const hamburgerIcon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>';
@@ -919,7 +920,7 @@
 
   function mapCardHtml(mapId = 'dashboard-map') {
     const fmCount = dashboardFmPositions().length;
-    return '<section class="card dashboard-map-card">' +
+    return '<section class="card bento-card dashboard-map-card">' +
       '<div class="card-head"><div><h2>Peta outlet dan petugas FM</h2><p>Lokasi outlet, status survey, dan posisi terakhir petugas.</p></div>' +
       '<span class="status-pill map-fm-pill ' + (fmCount ? 'online">Posisi FM tersedia' : '">Belum ada posisi FM') + '</span></div>' +
       '<div class="filter-row" role="group" aria-label="Filter peta">' +
@@ -1257,11 +1258,29 @@
       metricCard('Interaksi konsumen', m.interactions, targets.interactions) + metricCard('Kendala terbuka', m.openIssues, null, 'Perlu tindak lanjut');
   }
 
+  function dashboardHighlights() {
+    const metrics = state.dashboard?.metrics || {};
+    const target = state.dashboard?.targets?.fmVisits || 360;
+    const progress = metrics.fmVisits == null ? null : pct(metrics.fmVisits, target);
+    const kpis = [['Kunjungan FM', metrics.fmVisits], ['Outlet Qualified', metrics.qualifiedUnique], ['Survei FM', metrics.surveys]];
+    return '<div class="bento-completion"><div><span>Target kunjungan FM</span><strong>' +
+      (progress == null ? '—' : fmtNum(metrics.fmVisits) + ' / ' + fmtNum(target)) + '</strong></div>' +
+      '<div class="bento-completion-track" role="progressbar" aria-label="Target kunjungan FM" aria-valuenow="' + (progress ?? 0) +
+      '"><span style="width:' + (progress ?? 0) + '%"></span></div></div>' +
+      '<div class="bento-highlight-kpis">' + kpis.map(([label, value]) => '<div class="bento-highlight-kpi"><strong>' +
+        (value == null ? '—' : fmtNum(value)) + '</strong><span>' + esc(label) + '</span></div>').join('') + '</div>';
+  }
+
+  function dashboardLead(title, subtitle, right = '') {
+    return '<div class="dashboard-lead bento-card">' + pageHead(title, subtitle, right) +
+      '<div class="dashboard-highlights" data-bento-highlights>' + dashboardHighlights() + '</div></div>';
+  }
+
   function homePage() {
     if (state.user && state.user.role === 'CLIENT') return clientHomePage();
     if (state.user && state.user.role === 'FM') return fmHomePage();
     const open = state.openAttendance;
-    const attendance = '<section class="card attendance-card"><div class="card-head"><h2>Kehadiran</h2>' +
+    const attendance = '<section class="card bento-card bento-dark attendance-card"><div class="card-head"><h2>Kehadiran</h2>' +
       '<span class="tag ' + (open ? 'green">Check In aktif' : 'gray">Belum Check In') + '</span></div>' +
       (open ? '<p class="attendance-time"><strong>' + esc(fmtDateTime(open.checkin_at || open.at)) + '</strong> <span class="muted">Waktu Check In</span></p>' +
         '<p class="small muted">ID ' + esc(open.attendance_id) + '</p><button class="btn btn-primary btn-block" data-act="checkout">Check Out dengan foto dan GPS</button>' :
@@ -1271,16 +1290,16 @@
     if (state.user.role !== 'SPG') actions += '<button class="action-tile" data-act="start-input"><strong>Isi laporan FM</strong><small>Kunjungan, kualifikasi, POSM, edukasi, dan survey.</small></button>';
     actions += '<button class="action-tile" data-act="nav" data-page="reports"><strong>Lihat laporan</strong><small>Rekap periode dan aktivitas terbaru.</small></button>';
     if (state.user.role === 'SPG') actions += '<button class="action-tile" data-act="start-input"><strong>Aktivasi SPG</strong><small>Catat aktivasi di outlet qualified.</small></button><button class="action-tile" data-act="select-form" data-form-type="interaction"><strong>Interaksi konsumen</strong><small>Catat minat beli dan lead.</small></button>';
-    const quick = '<section class="card"><h2>Aksi cepat</h2><div class="action-grid">' + actions + '</div></section>';
-    const kpis = '<section class="card"><div class="card-head"><div><h2>Progres program</h2><p>Realisasi terhadap target program.</p></div>' +
+    const quick = '<section class="card bento-card"><h2>Aksi cepat</h2><div class="action-grid">' + actions + '</div></section>';
+    const kpis = '<section class="card bento-card program-bento"><div class="card-head"><div><h2>Progres program</h2><p>Realisasi terhadap target program.</p></div>' +
       (canAccessFmReports() ? '<span class="client-updated-label">Survei FM tersimpan <strong data-live-survey-count>' + liveSurveyCount() +
         '</strong><small data-live-summary-time>' + esc(fmtDashboardTime(state.dashboard?.updatedAt)) + '</small></span>' : '') +
       '</div><div class="grid grid-3 metric-grid" data-live-admin-kpis>' + adminScorecards() + '</div></section>';
-    const notes = '<section class="card operating-notes"><h2>Standar program</h2>' +
+    const notes = '<section class="card bento-card operating-notes"><h2>Standar program</h2>' +
       '<div class="report-row"><strong>Bukti kunjungan</strong><p>Sertakan foto dan lokasi saat Check In/Out. Lengkapi bukti outlet sebelum kualifikasi.</p></div>' +
       '<div class="report-row"><strong>Aktivasi SPG</strong><p>Aktivasi hanya dapat disimpan untuk outlet qualified yang memiliki bukti.</p></div>' +
       '<div class="report-row"><strong>Batas laporan 20.00 WIB</strong><p>Pastikan laporan tersinkron sebelum batas waktu harian.</p></div></section>';
-    return pageHead('Halo, ' + (state.user.full_name || state.user.username).split(' ')[0], fmtDate(new Date().toISOString())) +
+    return dashboardLead('Halo, ' + (state.user.full_name || state.user.username).split(' ')[0], fmtDate(new Date().toISOString())) +
       '<div class="home-layout"><div class="home-side">' + attendance + quick + '</div><div class="home-main">' + kpis +
       (state.user.role === 'ADMIN' ? visitReviewDashboardCard() : '') +
       mapCardHtml('dashboard-map') + '</div><div class="home-standards">' + notes + '</div></div>';
@@ -1305,7 +1324,7 @@
       '<div class="fm-stat"><span>Interaksi</span><strong>' + fmtNum(interactions) + '</strong></div>' +
       '<div class="fm-stat"><span>Evidence</span><strong>' + fmtNum(evidence) + '</strong></div>' +
     '</div>';
-    const progressHtml = '<section class="card fm-progress-card"><div class="fm-progress-heading">' +
+    const progressHtml = '<section class="card bento-card bento-dark fm-progress-card"><div class="fm-progress-heading">' +
       '<div><h2>Progres hari ini</h2><p>' + fmtNum(completed) + ' dari ' + fmtNum(total) + ' kunjungan selesai</p></div><strong>' + progress + '%</strong></div>' +
       '<div class="fm-progress-track" role="progressbar" aria-label="Kunjungan selesai" aria-valuenow="' + progress + '"><span style="width:' + progress + '%"></span></div>' +
       statsHtml + '</section>';
@@ -1314,9 +1333,9 @@
 
     let routeContent = '';
     if (!route) {
-      routeContent = '<div class="card fm-empty"><strong>Memuat rencana kunjungan…</strong><p>Rute hari ini sedang diambil dari sistem.</p></div>';
+      routeContent = '<div class="card bento-card fm-empty is-loading"><strong>Memuat rencana kunjungan…</strong><p>Rute hari ini sedang diambil dari sistem.</p></div>';
     } else if (!items.length) {
-      routeContent = '<div class="card fm-empty"><strong>Belum ada penugasan rencana kunjungan hari ini</strong><p>TL atau Admin belum menetapkan rute. Gunakan pendaftaran outlet baru (NOO) untuk mencatat kunjungan mandiri.</p></div>';
+      routeContent = '<div class="card bento-card fm-empty"><strong>Belum ada penugasan rencana kunjungan hari ini</strong><p>TL atau Admin belum menetapkan rute. Gunakan pendaftaran outlet baru (NOO) untuk mencatat kunjungan mandiri.</p></div>';
     } else {
       const hasOtherOpen = Boolean(active);
       routeContent = '<div class="fm-route-list">' + items.map((item, index) => {
@@ -1353,11 +1372,11 @@
     let activeNotice = '';
     if (active && !activeItem) {
       const activeOutlet = state.outletList.find((outlet) => String(outlet.outlet_id) === String(active.outlet_id));
-      activeNotice = '<div class="card fm-active-alert"><div><span class="eyebrow">Check In masih aktif</span><strong>' + esc(activeOutlet ? activeOutlet.outlet_name : (active.outlet_id || 'Outlet sebelumnya')) + '</strong><p>Check Out harus diselesaikan pada outlet yang sama sebelum memulai rute berikutnya.</p></div><button class="btn btn-primary" data-act="fm-checkout" data-outlet="' + esc(active.outlet_id || '') + '">Check Out sekarang</button></div>';
+      activeNotice = '<div class="card bento-card fm-active-alert"><div><span class="eyebrow">Check In masih aktif</span><strong>' + esc(activeOutlet ? activeOutlet.outlet_name : (active.outlet_id || 'Outlet sebelumnya')) + '</strong><p>Check Out harus diselesaikan pada outlet yang sama sebelum memulai rute berikutnya.</p></div><button class="btn btn-primary" data-act="fm-checkout" data-outlet="' + esc(active.outlet_id || '') + '">Check Out sekarang</button></div>';
     }
 
     return pageHead('Halo, ' + greeting, dateLabel, nooAction) + '<div class="fm-layout"><div>' + progressHtml + activeNotice + '</div>' +
-      '<section class="card fm-route-section"><div class="card-head"><div><h2>Rencana kunjungan</h2><p>' + fmtNum(total) + ' outlet ditugaskan</p></div></div>' +
+      '<section class="card bento-card fm-route-section"><div class="card-head"><div><h2>Rencana kunjungan</h2><p>' + fmtNum(total) + ' outlet ditugaskan</p></div></div>' +
       routeContent + '</section></div>';
   }
 
@@ -1409,24 +1428,24 @@
         (issueCount ? fmtNum(issueCount) + ' kendala terbuka' : 'Tidak ada kendala terbuka') + '</strong></div>'
       : '<div class="empty-state compact">Status tindak lanjut belum tersedia.</div>';
 
-    return pageHead('Ringkasan program', 'Capaian, lokasi, dan aktivitas tim lapangan.', '<span class="client-updated-label">Pembaruan data <strong data-live-summary-time>' + esc(fmtDashboardTime(state.dashboard?.updatedAt)) + '</strong></span>') +
+    return dashboardLead('Ringkasan program', 'Capaian, lokasi, dan aktivitas tim lapangan.', '<span class="client-updated-label">Pembaruan data <strong data-live-summary-time>' + esc(fmtDashboardTime(state.dashboard?.updatedAt)) + '</strong></span>') +
       '<div class="client-dashboard-grid">' +
-        '<section class="card client-scorecard"><h2>Pencapaian terhadap target</h2><p class="small muted">Survei FM tersimpan <strong data-live-survey-count>' + liveSurveyCount() +
+        '<section class="card bento-card client-scorecard"><h2>Pencapaian terhadap target</h2><p class="small muted">Survei FM tersimpan <strong data-live-survey-count>' + liveSurveyCount() +
         '</strong></p><div data-live-client-kpis>' + clientScorecards() + '</div></section>' +
-        '<aside class="client-side-column"><section class="card client-health-card"><h2>Tindak lanjut</h2>' + issuePanel +
+        '<aside class="client-side-column"><section class="card bento-card bento-dark client-health-card"><h2>Tindak lanjut</h2>' + issuePanel +
         '<div class="row"><button class="btn btn-plain" data-act="nav" data-page="reports">Buka laporan program</button>' +
         visitReviewLink('followup', 'Lihat prioritas sales') + '</div></section>' +
-        '<section class="card client-activity-card"><h2>Aktivitas terbaru</h2><div data-live-client-activity>' + clientRecentActivities() + '</div>' +
+        '<section class="card bento-card client-activity-card"><h2>Aktivitas terbaru</h2><div data-live-client-activity>' + clientRecentActivities() + '</div>' +
         visitReviewLink() + '</section></aside>' +
       '</div>' + mapCardHtml('dashboard-map-client') +
       '<div class="row client-detail-actions"><button class="btn btn-plain" data-act="nav" data-page="outlets">Lihat outlet</button><button class="btn btn-plain" data-act="nav" data-page="reports">Lihat laporan & evidence</button></div>';
   }
 
   function nooFormPage() {
-    if (state.user.role !== 'FM' && !['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
+    if (state.user.role !== 'FM' && !['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card bento-card">Akses tidak diizinkan.</div>';
     if (!state.openAttendance) {
       return pageHead('Check In Diperlukan', 'Lakukan Check In di lokasi outlet sebelum mendaftarkan outlet baru.') +
-        '<div class="card"><div class="notice warning">Wajib Check In dengan foto dan GPS sebelum input data outlet baru.</div><button class="btn btn-primary btn-block" data-act="start-noo">Check In Sekarang</button></div>';
+        '<div class="card bento-card"><div class="notice warning">Wajib Check In dengan foto dan GPS sebelum input data outlet baru.</div><button class="btn btn-primary btn-block" data-act="start-noo">Check In Sekarang</button></div>';
     }
     const cities = ['Jakarta Pusat','Jakarta Utara','Jakarta Barat','Jakarta Selatan','Jakarta Timur','Bogor','Depok','Tangerang','Tangerang Selatan','Bekasi','Lainnya'];
     const types = ['Toko sparepart','Distributor','Bengkel','Workshop','Toko sparepart dan bengkel','Lainnya'];
@@ -1444,7 +1463,7 @@
       field('noo_phone','Nomor Telepon PIC','tel',{required:true,placeholder:'Nomor WhatsApp / HP'});
 
     return pageHead('Daftarkan Outlet Baru', 'Setelah tersimpan, sistem akan langsung membuka Form Kunjungan & Survey Outlet.') +
-      '<form data-form="nooOutlet" class="card">' +
+      '<form data-form="nooOutlet" class="card bento-card">' +
         '<div class="notice success">' +
           '<strong>Check In aktif.</strong> Lokasi dari Check In ini akan disimpan pada outlet baru.' +
         '</div>' +
@@ -1457,9 +1476,9 @@
   }
 
   function outletsPage() {
-    const controls = '<div class="card outlet-controls"><form id="outlet-search-form" class="search-row" role="search"><input id="outlet-search" value="' + esc(state.outletQuery) + '" type="search" autocomplete="off" placeholder="Cari nama, area, atau alamat" aria-label="Cari outlet" aria-controls="outlet-results"></form><div class="filter-row" role="group" aria-label="Filter outlet">' + [['all','Semua'],['qualified','Qualified'],['prospect','Prospect'],['P1','Prioritas P1']].map(([id,label]) => filterButton('outlet-filter', id, label, state.outletFilter === id)).join('') + '</div><div class="form-note">Daftar prospect tetap berstatus belum terverifikasi sampai ada hasil field survey.</div></div>';
+    const controls = '<div class="card bento-card outlet-controls"><form id="outlet-search-form" class="search-row" role="search"><input id="outlet-search" value="' + esc(state.outletQuery) + '" type="search" autocomplete="off" placeholder="Cari nama, area, atau alamat" aria-label="Cari outlet" aria-controls="outlet-results"></form><div class="filter-row" role="group" aria-label="Filter outlet">' + [['all','Semua'],['qualified','Qualified'],['prospect','Prospect'],['P1','Prioritas P1']].map(([id,label]) => filterButton('outlet-filter', id, label, state.outletFilter === id)).join('') + '</div><div class="form-note">Daftar prospect tetap berstatus belum terverifikasi sampai ada hasil field survey.</div></div>';
     return pageHead('Outlet & prospect', 'Daftar outlet sasaran dan status kualifikasi.') + controls +
-      '<section class="card" id="outlet-results" aria-labelledby="outlet-results-title" aria-busy="' + !state.outletBrowse + '">' + outletResultsHtml() + '</section>';
+      '<section class="card bento-card" id="outlet-results" aria-labelledby="outlet-results-title" aria-busy="' + !state.outletBrowse + '">' + outletResultsHtml() + '</section>';
   }
   function outletResultsHtml() {
     const result = state.outletBrowse;
@@ -1509,8 +1528,8 @@
   }
 
   function inputPage() {
-    if (state.user.role === 'CLIENT') return pageHead('Mode hanya-baca','Akun client tidak dapat mengirim atau mengubah data operasional.') + '<div class="card"><div class="notice">Gunakan Dashboard, Outlet, dan Laporan untuk memantau program.</div><button class="btn btn-primary btn-block" data-act="nav" data-page="reports">Buka laporan</button></div>';
-    if (state.user.role === 'FM' && (!state.openAttendance || !state.openAttendance.outlet_id)) return pageHead('Check In diperlukan','Pilih outlet dari Rencana Kunjungan hari ini, lalu lakukan Check In dengan foto dan GPS.') + '<div class="card"><div class="notice warning">Input kunjungan hanya terbuka setelah Check In pada outlet yang ditugaskan TL/Admin.</div><button class="btn btn-primary btn-block" data-act="nav" data-page="home">Kembali ke Rencana Kunjungan</button></div>';
+    if (state.user.role === 'CLIENT') return pageHead('Mode hanya-baca','Akun client tidak dapat mengirim atau mengubah data operasional.') + '<div class="card bento-card"><div class="notice">Gunakan Dashboard, Outlet, dan Laporan untuk memantau program.</div><button class="btn btn-primary btn-block" data-act="nav" data-page="reports">Buka laporan</button></div>';
+    if (state.user.role === 'FM' && (!state.openAttendance || !state.openAttendance.outlet_id)) return pageHead('Check In diperlukan','Pilih outlet dari Rencana Kunjungan hari ini, lalu lakukan Check In dengan foto dan GPS.') + '<div class="card bento-card"><div class="notice warning">Input kunjungan hanya terbuka setelah Check In pada outlet yang ditugaskan TL/Admin.</div><button class="btn btn-primary btn-block" data-act="nav" data-page="home">Kembali ke Rencana Kunjungan</button></div>';
     if (state.user.role === 'FM' && state.openAttendance && (!state.selectedOutlet || String(state.selectedOutlet.outlet_id) !== String(state.openAttendance.outlet_id))) { state.selectedOutlet = state.outletList.find((outlet) => String(outlet.outlet_id) === String(state.openAttendance.outlet_id)) || state.selectedOutlet; }
     if (state.inputType === 'visit') return visitFormPage();
     if (state.inputType === 'activation') return activationFormPage();
@@ -1525,7 +1544,7 @@
       ['visit','FM Visit + Qualification','Kunjungan, klasifikasi outlet, POSM, edukasi dan TRW survey dalam satu alur.'],
       ['issue','Catat kendala','Issue lapangan, tindakan, PIC dan deadline.']
     ].filter(([key]) => state.user.role !== 'FM' || key !== 'issue');
-    return pageHead('Pilih jenis laporan','Form dibuat berurutan agar tidak perlu mengisi data yang sama berulang kali.') + '<div class="card"><div class="notice ' + (state.openAttendance ? 'success' : 'warning') + '">' + (state.openAttendance ? '<strong>Check In aktif.</strong> Anda dapat melanjutkan laporan lapangan.' : '<strong>Anda belum Check In.</strong> Check In dengan foto dan GPS harus dilakukan sebelum menyimpan laporan.') + '</div><div class="action-grid">' + tiles.map(([key,title,desc]) => '<button class="action-tile" data-act="select-form" data-form-type="' + key + '"><strong>' + esc(title) + '</strong><small>' + esc(desc) + '</small></button>').join('') + '</div></div>' + (state.selectedOutlet ? '<div class="card"><div class="eyebrow">Outlet terpilih</div><h3>' + esc(state.selectedOutlet.outlet_name) + '</h3><p class="muted small">' + esc(state.selectedOutlet.city || '') + ' · ' + esc(state.selectedOutlet.outlet_id) + '</p><button class="btn btn-small btn-plain" data-act="clear-outlet">Ganti outlet</button></div>' : '<div class="card"><h3>Belum memilih outlet</h3><p class="muted small">Pilih outlet melalui menu Outlet sebelum membuka laporan kunjungan/aktivasi.</p><button class="btn btn-primary" data-act="nav" data-page="outlets">Cari outlet</button></div>');
+    return pageHead('Pilih jenis laporan','Form dibuat berurutan agar tidak perlu mengisi data yang sama berulang kali.') + '<div class="card bento-card"><div class="notice ' + (state.openAttendance ? 'success' : 'warning') + '">' + (state.openAttendance ? '<strong>Check In aktif.</strong> Anda dapat melanjutkan laporan lapangan.' : '<strong>Anda belum Check In.</strong> Check In dengan foto dan GPS harus dilakukan sebelum menyimpan laporan.') + '</div><div class="action-grid">' + tiles.map(([key,title,desc]) => '<button class="action-tile" data-act="select-form" data-form-type="' + key + '"><strong>' + esc(title) + '</strong><small>' + esc(desc) + '</small></button>').join('') + '</div></div>' + (state.selectedOutlet ? '<div class="card bento-card"><div class="eyebrow">Outlet terpilih</div><h3>' + esc(state.selectedOutlet.outlet_name) + '</h3><p class="muted small">' + esc(state.selectedOutlet.city || '') + ' · ' + esc(state.selectedOutlet.outlet_id) + '</p><button class="btn btn-small btn-plain" data-act="clear-outlet">Ganti outlet</button></div>' : '<div class="card bento-card"><h3>Belum memilih outlet</h3><p class="muted small">Pilih outlet melalui menu Outlet sebelum membuka laporan kunjungan/aktivasi.</p><button class="btn btn-primary" data-act="nav" data-page="outlets">Cari outlet</button></div>');
   }
   function selectedOutletBlock() {
     if (!state.selectedOutlet) return '<div class="notice warning">Pilih outlet terlebih dahulu. <button type="button" class="link-btn" data-act="nav" data-page="outlets">Buka daftar outlet</button></div>';
@@ -1533,7 +1552,7 @@
   }
     function visitFormPage() {
     if (!state.selectedOutlet) return pageHead('Kunjungan outlet','Pilih outlet terlebih dahulu.') + selectedOutletBlock();
-    if (state.user.role === 'SPG') return pageHead('Form FM Visit','Modul ini hanya untuk FM, TL, PM, atau Admin.') + '<div class="card">Silakan pilih modul SPG Activation atau Interaction.</div>';
+    if (state.user.role === 'SPG') return pageHead('Form FM Visit','Modul ini hanya untuk FM, TL, PM, atau Admin.') + '<div class="card bento-card">Silakan pilih modul SPG Activation atau Interaction.</div>';
     
     // The first four fields apply to every visit.
     const visitSection = field('visit_type','1.1 Tipe Kunjungan','select',{required:true,blank:'Pilih tipe kunjungan',options:['Existing','New Prospect']}) +
@@ -1666,7 +1685,7 @@
     return pageHead('Kunjungan & Kualifikasi Toko','Sesuai standar kuesioner resmi TRW (5 Bagian).') +
       selectedOutletBlock() +
       (state.openAttendance ? '' : '<div class="notice warning">Wajib Check In dengan foto + GPS sebelum menyimpan kuesioner.</div>') +
-      '<form data-form="visit" class="card">' +
+      '<form data-form="visit" class="card bento-card">' +
         section('1','Data Kunjungan',visitSection,'Foto tampak depan & tampak dalam toko menjadi evidence utama.') +
         '<fieldset class="visit-branch visit-questionnaire" data-visit-branch="open" hidden disabled>' +
         section('2','Kualifikasi Outlet',qualSection,'Pastikan verifikasi stok aktif, SOW final, dan brand fast moving.') +
@@ -1679,12 +1698,12 @@
       '</form>' 
   }
   function activationFormPage() {
-    if (state.user.role !== 'SPG' && !['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
-    if (!state.selectedOutlet) return pageHead('Aktivasi outlet','Pilih outlet qualified terlebih dahulu.') + '<div class="card"><button class="btn btn-primary" data-act="nav" data-page="outlets">Cari outlet qualified</button></div>';
+    if (state.user.role !== 'SPG' && !['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card bento-card">Akses tidak diizinkan.</div>';
+    if (!state.selectedOutlet) return pageHead('Aktivasi outlet','Pilih outlet qualified terlebih dahulu.') + '<div class="card bento-card"><button class="btn btn-primary" data-act="nav" data-page="outlets">Cari outlet qualified</button></div>';
     const o = state.selectedOutlet; const qualified = o.is_qualified || String(o.status).toUpperCase() === 'QUALIFIED';
     const qualification = qualified ? '<div class="notice success">Outlet qualified. Aktivasi dapat dilaporkan.</div>' : '<div class="notice warning">Outlet ini belum berstatus qualified. Aktivasi SPG belum dapat disimpan. Pilih outlet berstatus QUALIFIED atau minta FM menyelesaikan qualification.</div>';
     const formContent = field('activation_attendance_count','Jumlah peserta / mekanik yang hadir','number',{min:0,value:'0'}) + field('activation_education','Edukasi TRW dilakukan?','select',{required:true,blank:'Pilih ya / tidak',options:['Ya','Tidak']}) + field('activation_demo','Demo produk dilakukan?','select',{required:true,blank:'Pilih ya / tidak',options:['Ya','Tidak']}) + field('activation_catalogue','Katalog ditinggalkan?','select',{required:true,blank:'Pilih ya / tidak',options:['Ya','Tidak']}) + field('activation_owner','Nama owner / PIC','text',{placeholder:'Pemilik toko / kepala mekanik'}) + field('activation_verified','Owner melakukan verifikasi?','select',{required:true,blank:'Pilih ya / tidak',options:['Ya','Tidak']}) + field('activation_notes','Catatan aktivasi','textarea',{full:true,placeholder:'Materi, pertanyaan, kebutuhan follow-up…'}) + photoField('activation','Foto aktivitas SPG','Wajib untuk evidence activation.',true);
-    return pageHead('Edukasi & demo TRW','Log activation hanya untuk outlet yang telah qualified.') + selectedOutletBlock() + qualification + '<form data-form="activation" class="card">' + section('1','Aktivasi',formContent,'Catat kehadiran sesi, edukasi, demo, dan bukti foto.') + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="outlets">Ganti outlet</button><button type="submit" class="btn btn-primary" ' + (qualified ? '' : 'disabled') + '>Simpan aktivasi</button></div></form>';
+    return pageHead('Edukasi & demo TRW','Log activation hanya untuk outlet yang telah qualified.') + selectedOutletBlock() + qualification + '<form data-form="activation" class="card bento-card">' + section('1','Aktivasi',formContent,'Catat kehadiran sesi, edukasi, demo, dan bukti foto.') + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="outlets">Ganti outlet</button><button type="submit" class="btn btn-primary" ' + (qualified ? '' : 'disabled') + '>Simpan aktivasi</button></div></form>';
   }
   function interactionFormPage() {
     const acts = ((state.reports && state.reports.activations) || []).filter((x) => ['ADMIN','PM','TL'].includes(state.user.role) || !x.user_id || x.user_id === state.user.user_id).filter((x) => !state.selectedOutlet || String(x.outlet_id) === String(state.selectedOutlet.outlet_id));
@@ -1694,17 +1713,17 @@
     const content = activationField + field('interaction_count','Jumlah end-user yang berinteraksi','number',{required:true,min:0,value:'1'}) + field('interaction_intent','Purchase intent (1–5)','select',{options:[{value:'',label:'Belum dinilai'},{value:'1',label:'1 — sangat rendah'},{value:'2',label:'2 — rendah'},{value:'3',label:'3 — sedang'},{value:'4',label:'4 — tinggi'},{value:'5',label:'5 — sangat tinggi'}]}) + field('interaction_brand_used','Brand yang digunakan saat ini','text',{placeholder:'Brand existing'}) + field('interaction_brand_considered','Brand yang dipertimbangkan','text',{placeholder:'TRW / kompetitor / belum tahu'}) + field('interaction_requested','Informasi yang diminta','select',{options:['Harga','Ketersediaan SKU','Product knowledge','Lokasi pembelian','Promo','Tidak ada','Lainnya']}) + field('interaction_lead','Ada potential lead?','select',{required:true,options:[{value:'Tidak',label:'Tidak'},{value:'Ya',label:'Ya — perlu follow-up'}]}) + field('interaction_notes','Catatan','textarea',{full:true,placeholder:'Catatan singkat, jangan masukkan data pribadi konsumen yang tidak diperlukan.'});
     const marketInsight = field('spg_current_brand','Brand yang ditemukan','text',{placeholder:'Brand yang saat ini dijual/digunakan'}) + field('spg_current_volume','Volume / frekuensi penjualan','text',{placeholder:'Estimasi dan periode'}) + field('spg_trw_stock','Stok TRW tersedia?','select',{options:['Ya','Tidak','Belum diketahui']}) + field('spg_trw_price','Harga TRW (Rp)','number',{min:0}) + field('spg_competitor_brand','Brand kompetitor utama','text') + field('spg_competitor_price','Harga kompetitor (Rp)','number',{min:0}) + field('spg_barrier_switching','Hambatan berpindah brand','select',{options:['Harga','Ketersediaan stok','Brand preference','Kualitas / performa','Belum ada kebutuhan','Lainnya','Tidak diketahui']}) + field('spg_restock_frequency','Frekuensi restock','select',{options:['Mingguan','2 mingguan','Bulanan','Tidak rutin','Belum diketahui']}) + field('spg_preferred_sku','SKU / kategori pilihan','text') + field('spg_brand_awareness','Awareness TRW','select',{options:['Tinggi','Sedang','Rendah','Belum tahu TRW']}) + field('spg_quality_perception','Persepsi kualitas','select',{options:['Baik','Netral','Kurang','Belum pernah menggunakan']}) + field('spg_price_perception','Persepsi harga','select',{options:['Kompetitif','Sesuai pasar','Terlalu tinggi','Belum diketahui']}) + field('spg_unmet_demand','Kebutuhan yang belum terpenuhi','textarea',{full:true}) + field('spg_market_insight','Insight dan rekomendasi','textarea',{full:true,placeholder:'Temuan atau follow-up yang disarankan.'});
     const insightBlock = '<details class="optional-block field-full"><summary>Tambah market insight pelanggan (opsional)</summary><p class="muted small">Isi bila ada informasi relevan dari percakapan pelanggan atau mekanik.</p><div class="field-grid">' + marketInsight + '</div></details>';
-    return pageHead('End-user interaction','Bedakan jumlah interaksi, purchase intent, lead, dan sales. Interaksi bukan konversi penjualan.') + '<form data-form="interaction" class="card">' + section('1','Interaksi konsumen',content,'Gunakan hitungan agregat. Hindari menyimpan data pribadi yang tidak diperlukan.') + section('2','Market insight',insightBlock,'Opsional; cukup isi informasi yang berhasil diverifikasi.') + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="input">Kembali</button><button type="submit" class="btn btn-primary">Simpan interaksi</button></div></form>';
+    return pageHead('End-user interaction','Bedakan jumlah interaksi, purchase intent, lead, dan sales. Interaksi bukan konversi penjualan.') + '<form data-form="interaction" class="card bento-card">' + section('1','Interaksi konsumen',content,'Gunakan hitungan agregat. Hindari menyimpan data pribadi yang tidak diperlukan.') + section('2','Market insight',insightBlock,'Opsional; cukup isi informasi yang berhasil diverifikasi.') + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="input">Kembali</button><button type="submit" class="btn btn-primary">Simpan interaksi</button></div></form>';
   }
   function issueFormPage() {
     const content = field('issue_title','Kendala / issue','text',{required:true,placeholder:'Contoh: stok banner habis'}) + field('issue_action','Tindakan yang dibutuhkan','textarea',{full:true,placeholder:'Apa langkah penyelesaiannya?'}) + field('issue_owner','PIC tindak lanjut','text',{placeholder:'Nama atau role'}) + field('issue_deadline','Target penyelesaian','date',{}) + field('issue_priority','Prioritas','select',{options:['Normal','Tinggi','Kritis']}) + field('issue_notes','Catatan tambahan','textarea',{full:true,placeholder:'Detail yang membantu penyelesaian.'});
-    return pageHead('Catat kendala lapangan','Setiap kendala memiliki action, PIC, deadline dan status.') + selectedOutletBlock() + '<form data-form="issue" class="card">' + section('1','Kendala dan tindak lanjut',content) + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="input">Kembali</button><button type="submit" class="btn btn-primary">Simpan issue</button></div></form>';
+    return pageHead('Catat kendala lapangan','Setiap kendala memiliki action, PIC, deadline dan status.') + selectedOutletBlock() + '<form data-form="issue" class="card bento-card">' + section('1','Kendala dan tindak lanjut',content) + '<div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="input">Kembali</button><button type="submit" class="btn btn-primary">Simpan issue</button></div></form>';
   }
 
   function clientExportCard() {
     const today = localDate();
     const range = state.clientExportRange || { from: today.slice(0, 8) + '01', to: today };
-    return '<form data-form="exportClient" class="card client-export-card" aria-labelledby="client-export-title" aria-busy="' + state.clientExporting + '">' +
+    return '<form data-form="exportClient" class="card bento-card client-export-card" aria-labelledby="client-export-title" aria-busy="' + state.clientExporting + '">' +
       '<h2 id="client-export-title">Unduh laporan survei FM</h2>' +
       '<p class="muted small">Excel memuat ringkasan, data outlet, bukti, dan hasil survei lengkap. Filter mengikuti tanggal kunjungan dalam WIB.</p>' +
       '<div class="field-grid">' +
@@ -1776,6 +1795,8 @@
   }
 
   function updateLiveSummary() {
+    const highlights = $('[data-bento-highlights]');
+    if (highlights) highlights.innerHTML = dashboardHighlights();
     const survey = $('[data-live-survey-count]');
     if (survey) survey.textContent = liveSurveyCount();
     const time = $('[data-live-summary-time]');
@@ -1804,7 +1825,7 @@
   }
 
   function visitReviewDashboardCard() {
-    return '<section class="card"><div class="card-head"><div><h2>Tinjauan kunjungan FM</h2><p>Periksa hasil kualifikasi dan bukti foto setiap kunjungan.</p></div></div><div class="row">' +
+    return '<section class="card bento-card"><div class="card-head"><div><h2>Tinjauan kunjungan FM</h2><p>Periksa hasil kualifikasi dan bukti foto setiap kunjungan.</p></div></div><div class="row">' +
       visitReviewLink() + visitReviewLink('missing', 'Cek foto belum lengkap') + visitReviewLink('closed', 'Kunjungan toko tutup') + '</div></section>';
   }
 
@@ -1820,12 +1841,12 @@
     const chips = VISIT_REVIEW_FILTERS.map(([key, label]) =>
       filterButton('visit-review-filter', key, label + (data ? ' (' + fmtNum(data.summary[key]) + ')' : ''), filter === key)
     ).join('');
-    const controls = '<form data-form="visitReviewSearch" class="card"><div class="field-grid">' +
+    const controls = '<form data-form="visitReviewSearch" class="card bento-card"><div class="field-grid">' +
       field('review_q', 'Cari outlet, kota, atau petugas FM', 'search', { full: true, value: filters.q || '' }) +
       field('review_from', 'Tanggal mulai', 'date', { value: filters.from || '' }) +
       field('review_to', 'Tanggal akhir', 'date', { value: filters.to || '' }) + '</div>' +
       '<div class="form-actions"><button class="btn btn-primary" type="submit">Terapkan filter</button></div></form>';
-    let results = '<p role="status">Memuat kunjungan…</p>';
+    let results = '<p class="is-loading" role="status">Memuat kunjungan…</p>';
     if (error) results = '<p class="notice error" role="alert">' + esc(error) + '</p><button class="btn btn-plain" data-act="retry-visit-review">Coba lagi</button>';
     else if (!loading && data) {
       const rows = data.items.map((row) => {
@@ -1844,7 +1865,7 @@
         : '<div class="empty-state">Tidak ada kunjungan yang cocok dengan filter.</div>';
     }
     return pageHead('Tinjauan kunjungan FM', 'Buka detail kunjungan, alasan kualifikasi, dan foto outlet.') + controls +
-      '<section class="card"><div class="filter-row" aria-label="Status kunjungan">' + chips + '</div>' +
+      '<section class="card bento-card"><div class="filter-row" aria-label="Status kunjungan">' + chips + '</div>' +
       (filter === 'followup' ? '<p class="small muted">Kunjungan qualified dengan purchase intent 4–5.</p>' : '') + results + '</section>';
   }
 
@@ -1880,7 +1901,7 @@
   async function showVisitDetail(visitId) {
     if (!canAccessFmReports()) return;
     const token = state.token;
-    const dialog = showReadOnlyDialog('Detail kunjungan FM', '<p role="status">Memuat detail kunjungan…</p>');
+    const dialog = showReadOnlyDialog('Detail kunjungan FM', '<p class="is-loading" role="status">Memuat detail kunjungan…</p>');
     const content = $('.visit-dialog-content', dialog);
     const active = () => dialog.open && state.token === token;
     try {
@@ -1934,11 +1955,11 @@
     const tabs = [['daily','Harian'],['weekly','Mingguan'],['monthly','Bulanan']].map(([key,label]) =>
       filterButton('report-tab', key, label, state.periodTab === key, 'tab')).join('');
     const csvActions = isClient ? '' : '<div class="divider"></div><div class="row"><button class="btn btn-plain" data-act="export-summary" data-period="' + state.periodTab + '">Unduh ringkasan CSV</button><button class="btn btn-primary" data-act="export-records">Unduh data lengkap</button></div>';
-    const periodCards = '<div class="card"><div class="card-head"><div><h2>Ringkasan ' + ({daily:'harian',weekly:'mingguan',monthly:'bulanan'}[state.periodTab]) + '</h2><p class="muted small">' + esc(current.range || 'Muat data laporan untuk menghitung periode.') + '</p></div><button class="btn btn-small btn-plain" data-act="refresh-reports">Muat ulang</button></div><div class="grid grid-3 metric-grid">' + metricCard('FM visits',current.visits, null,'Visit tersimpan') + metricCard('POSM reports',current.posm,null,'Audit / tindakan POSM') + metricCard('Edukasi',current.education,null,'Log edukasi') + metricCard('Outlet qualification',current.qualifications,null,'Hasil verifikasi outlet') + metricCard('TRW surveys',current.surveys,null,'Survey FM') + metricCard('Competitor records',current.competitors,null,'Observasi kompetitor terstruktur') + metricCard('SPG market insight',current.spgSurveys,null,'Survey pada sesi activation') + metricCard('SPG activation days',current.activations,null,'Hari aktivasi') + metricCard('End-user interactions',current.interactions,null,'Interaksi agregat') + '</div>' + csvActions + '</div>';
+    const periodCards = '<div class="card bento-card"><div class="card-head"><div><h2>Ringkasan ' + ({daily:'harian',weekly:'mingguan',monthly:'bulanan'}[state.periodTab]) + '</h2><p class="muted small">' + esc(current.range || 'Muat data laporan untuk menghitung periode.') + '</p></div><button class="btn btn-small btn-plain" data-act="refresh-reports">Muat ulang</button></div><div class="grid grid-3 metric-grid">' + metricCard('FM visits',current.visits, null,'Visit tersimpan') + metricCard('POSM reports',current.posm,null,'Audit / tindakan POSM') + metricCard('Edukasi',current.education,null,'Log edukasi') + metricCard('Outlet qualification',current.qualifications,null,'Hasil verifikasi outlet') + metricCard('TRW surveys',current.surveys,null,'Survey FM') + metricCard('Competitor records',current.competitors,null,'Observasi kompetitor terstruktur') + metricCard('SPG market insight',current.spgSurveys,null,'Survey pada sesi activation') + metricCard('SPG activation days',current.activations,null,'Hari aktivasi') + metricCard('End-user interactions',current.interactions,null,'Interaksi agregat') + '</div>' + csvActions + '</div>';
     const tabsHead = '<div class="filter-row period-tabs" role="group" aria-label="Periode laporan">' + tabs + '</div>';
     const table = reportListSection();
     return pageHead('Laporan & evidence','Rekap periode, aktivitas lapangan, dan ekspor data.', canAccessFmReports() ? visitReviewLink() : '') + (canAccessFmReports() ? clientExportCard() : '') +
-      '<div class="card metric-strip"><div class="grid grid-3 metric-grid">' + metricCard('Unique outlets',m.uniqueVisited,180,'Outlet unik yang pernah dikunjungi') + metricCard('Evidence records',m.evidence,null,'Foto dan geo records') + metricCard('Open issues',m.openIssues,null,'Belum closed') + '</div></div>' + tabsHead + periodCards + '<div class="card"><div class="card-head"><div><h2>Aktivitas terbaru</h2><p class="muted small">Pilih kategori untuk melihat detail.</p></div></div><div class="filter-row report-tabs" role="group" aria-label="Kategori aktivitas">' + [['visits','FM Visit'],['attendance','Check In/Out'],['qualifications','Qualification'],['posm','POSM'],['education','Edukasi'],['surveys','Survey FM'],['competitors','Kompetitor'],['spgSurveys','Survey SPG'],['activations','SPG'],['interactions','Interaksi'],['issues','Issues'],['evidence','Evidence']].map(([key,label]) => filterButton('report-list-tab', key, label, state.reportTab === key, 'tab')).join('') + '</div>' + table + '</div>';
+      '<div class="card bento-card metric-strip"><div class="grid grid-3 metric-grid">' + metricCard('Unique outlets',m.uniqueVisited,180,'Outlet unik yang pernah dikunjungi') + metricCard('Evidence records',m.evidence,null,'Foto dan geo records') + metricCard('Open issues',m.openIssues,null,'Belum closed') + '</div></div>' + tabsHead + periodCards + '<div class="card bento-card"><div class="card-head"><div><h2>Aktivitas terbaru</h2><p class="muted small">Pilih kategori untuk melihat detail.</p></div></div><div class="filter-row report-tabs" role="group" aria-label="Kategori aktivitas">' + [['visits','FM Visit'],['attendance','Check In/Out'],['qualifications','Qualification'],['posm','POSM'],['education','Edukasi'],['surveys','Survey FM'],['competitors','Kompetitor'],['spgSurveys','Survey SPG'],['activations','SPG'],['interactions','Interaksi'],['issues','Issues'],['evidence','Evidence']].map(([key,label]) => filterButton('report-list-tab', key, label, state.reportTab === key, 'tab')).join('') + '</div>' + table + '</div>';
   }
   function reportListSection() {
     const r = state.reports || {};
@@ -1972,16 +1993,16 @@
     if (['ADMIN','PM','TL'].includes(role)) cards.push('<button class="action-tile" data-act="nav" data-page="createOutlet"><strong>Tambah outlet</strong><small>Daftarkan outlet aktif baru.</small></button>');
     cards.push('<button class="action-tile" data-act="logout"><strong>Logout aplikasi</strong><small>' + (role === 'CLIENT' ? 'Keluar dari akun client.' : 'Ini tidak mengakhiri Check In yang masih aktif.') + '</small></button>');
     const note = role === 'CLIENT'
-      ? '<div class="card"><h2>Akses hanya baca</h2><p class="muted small">Akun client dapat meninjau ringkasan program, outlet, laporan dan evidence yang tersedia. Data operasional tidak dapat ditambahkan atau diubah dari akun ini.</p></div>'
-      : '<div class="card"><h2>Catatan penggunaan</h2><p class="muted small">Aplikasi membutuhkan HTTPS untuk akses kamera dan GPS. Ketika offline, kiriman yang didukung disimpan di perangkat dan ditandai menunggu sinkronisasi. Jangan menghapus data browser sebelum antrean terkirim.</p><p class="muted small">Login/Logout mengatur sesi aplikasi. Check In/Check Out merekam kehadiran lapangan dengan foto dan GPS; keduanya tidak otomatis saling mengakhiri.</p></div>';
+      ? '<div class="card bento-card"><h2>Akses hanya baca</h2><p class="muted small">Akun client dapat meninjau ringkasan program, outlet, laporan dan evidence yang tersedia. Data operasional tidak dapat ditambahkan atau diubah dari akun ini.</p></div>'
+      : '<div class="card bento-card"><h2>Catatan penggunaan</h2><p class="muted small">Aplikasi membutuhkan HTTPS untuk akses kamera dan GPS. Ketika offline, kiriman yang didukung disimpan di perangkat dan ditandai menunggu sinkronisasi. Jangan menghapus data browser sebelum antrean terkirim.</p><p class="muted small">Login/Logout mengatur sesi aplikasi. Check In/Check Out merekam kehadiran lapangan dengan foto dan GPS; keduanya tidak otomatis saling mengakhiri.</p></div>';
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.19</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.20</p>';
   }
 
   function usersPage() {
-    if (state.user.role !== 'ADMIN') return '<div class="card">Akses hanya untuk Admin.</div>';
+    if (state.user.role !== 'ADMIN') return '<div class="card bento-card">Akses hanya untuk Admin.</div>';
     const form = field('user_full_name','Nama lengkap','text',{required:true}) + field('user_username','Username','text',{required:true,placeholder:'Contoh: fm.jakarta01'}) + field('user_role','Role','select',{required:true,options:['FM','SPG','TL','PM','ADMIN','CLIENT']}) + field('user_phone','Nomor telepon','tel',{placeholder:'Opsional'}) + newPasswordFields('user_password', 'Password awal');
     const rows = state.users.map((u) => [
       '<strong>' + esc(u.full_name) + '</strong><div class="tiny muted">' + esc(u.username) + '</div><div class="tiny muted">Login terakhir: ' + esc(fmtDateTime(u.last_login)) + '</div>',
@@ -1991,13 +2012,13 @@
     ]);
     const list = rows.length ? tableMarkup(['Nama / username', 'Role', 'Status', 'Aksi'], rows, 'Daftar user') :
       '<div class="empty-state">Belum ada user.</div>';
-    return pageHead('Manajemen user','Buat akun dengan role yang tepat dan nonaktifkan akun yang sudah tidak digunakan.') + '<div class="card"><h2>Buat user baru</h2><form data-form="createUser"><div class="field-grid">' + form + '</div><div class="form-actions"><button type="submit" class="btn btn-primary">Buat akun</button></div></form></div><div class="card"><div class="card-head"><div><h2>Daftar user</h2><p class="muted small">Password dan hash tidak pernah ditampilkan.</p></div><button class="btn btn-small btn-plain" data-act="refresh-users">Muat ulang</button></div>' + list + '</div>';
+    return pageHead('Manajemen user','Buat akun dengan role yang tepat dan nonaktifkan akun yang sudah tidak digunakan.') + '<div class="card bento-card"><h2>Buat user baru</h2><form data-form="createUser"><div class="field-grid">' + form + '</div><div class="form-actions"><button type="submit" class="btn btn-primary">Buat akun</button></div></form></div><div class="card bento-card"><div class="card-head"><div><h2>Daftar user</h2><p class="muted small">Password dan hash tidak pernah ditampilkan.</p></div><button class="btn btn-small btn-plain" data-act="refresh-users">Muat ulang</button></div>' + list + '</div>';
   }
 
   function createOutletPage() {
-    if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
+    if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card bento-card">Akses tidak diizinkan.</div>';
     const content = field('new_outlet_name','Nama outlet','text',{required:true}) + field('new_outlet_city','Kota','select',{required:true,options:['Jakarta Pusat','Jakarta Utara','Jakarta Barat','Jakarta Selatan','Jakarta Timur','Bogor','Depok','Tangerang','Tangerang Selatan','Bekasi','Lainnya']}) + field('new_outlet_area','Area / kecamatan','text',{placeholder:'Area cluster'}) + field('new_outlet_address','Alamat','textarea',{full:true}) + field('new_outlet_type','Tipe outlet','select',{options:['Toko sparepart','Distributor','Bengkel','Workshop','Toko sparepart dan bengkel','Lainnya']}) + field('new_outlet_segment','Klasifikasi SOW','select',{required:true,options:['Grosir','Semi Grosir','Retail','Belum diklasifikasi']}) + field('new_outlet_priority','Prioritas','select',{options:['P1','P2','P3']}) + field('new_outlet_contact','Nama PIC','text') + field('new_outlet_phone','Telepon PIC','tel');
-    return pageHead('Tambah outlet','Data baru dicatat sebagai outlet aktif; prospect hasil riset tetap dikelola di Prospects.') + '<form data-form="createOutlet" class="card"><div class="field-grid">' + content + '</div><div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="outlets">Batal</button><button type="submit" class="btn btn-primary">Simpan outlet</button></div></form>';
+    return pageHead('Tambah outlet','Data baru dicatat sebagai outlet aktif; prospect hasil riset tetap dikelola di Prospects.') + '<form data-form="createOutlet" class="card bento-card"><div class="field-grid">' + content + '</div><div class="form-actions"><button type="button" class="btn btn-plain" data-act="nav" data-page="outlets">Batal</button><button type="submit" class="btn btn-primary">Simpan outlet</button></div></form>';
   }
 
   function emptyBeatPicker() {
@@ -2092,7 +2113,7 @@
   }
 
   function beatPlanPage() {
-    if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card">Akses tidak diizinkan.</div>';
+    if (!['ADMIN','PM','TL'].includes(state.user.role)) return '<div class="card bento-card">Akses tidak diizinkan.</div>';
     const canEdit = ['ADMIN','TL'].includes(state.user.role);
     const userOptions = state.users.filter((u) => u.active && u.role === 'FM').map((u) => ({value:u.user_id,label:u.full_name + ' · FM'}));
     const picker = state.beatPicker;
@@ -2118,12 +2139,12 @@
       '<details class="beat-selection" hidden><summary>Lihat outlet yang dipilih</summary><ul class="beat-selection-list"></ul></details></div>';
 
     const form = canEdit
-      ? '<div class="card"><h2>Buat penugasan rute</h2><form data-form="beatPlan"><div class="field-grid">' + baseFields + '</div>' + batchSelectorHtml +
+      ? '<div class="card bento-card"><h2>Buat penugasan rute</h2><form data-form="beatPlan"><div class="field-grid">' + baseFields + '</div>' + batchSelectorHtml +
         '<div class="form-actions"><button type="submit" class="btn btn-primary">Simpan rencana kunjungan</button></div></form></div>'
-      : '<div class="card"><div class="notice">Akun PM dapat melihat jadwal, sedangkan pembuatan dan perubahan penugasan rute dilakukan oleh TL/Admin.</div></div>';
+      : '<div class="card bento-card"><div class="notice">Akun PM dapat melihat jadwal, sedangkan pembuatan dan perubahan penugasan rute dilakukan oleh TL/Admin.</div></div>';
 
     return pageHead('Rencana kunjungan','TL/Admin menetapkan rencana kunjungan hingga 20 outlet sekaligus per FM.') + form +
-      '<div class="card"><div class="card-head"><div><h2>Daftar rencana</h2><p class="muted small">Jadwal kunjungan yang sudah dibuat.</p></div>' +
+      '<div class="card bento-card"><div class="card-head"><div><h2>Daftar rencana</h2><p class="muted small">Jadwal kunjungan yang sudah dibuat.</p></div>' +
       '<button class="btn btn-small btn-plain" data-act="refresh-beats">Muat ulang</button></div><div id="beat-plan-rows">' + beatPlanRows() + '</div></div>';
   }
 

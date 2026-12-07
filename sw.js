@@ -1,22 +1,24 @@
-const CACHE_NAME = 'trw-field-shell-v1.6.19';
+const CACHE_NAME = 'trw-field-shell-v1.6.20';
 // Match the versioned URLs in index.html so the first completed install works offline.
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=1.6.19',
-  './app.js?v=1.6.19',
-  './client-report.js?v=1.6.19',
-  './config.js?v=1.6.19',
-  './manifest.webmanifest?v=1.6.19',
-  './vendor/leaflet.css?v=1.6.19',
-  './vendor/leaflet.js?v=1.6.19',
+  './styles.css?v=1.6.20',
+  './app.js?v=1.6.20',
+  './client-report.js?v=1.6.20',
+  './config.js?v=1.6.20',
+  './manifest.webmanifest?v=1.6.20',
+  './vendor/leaflet.css?v=1.6.20',
+  './vendor/leaflet.js?v=1.6.20',
   './vendor/leaflet.markercluster-1.5.3.js',
-  './icons/icon-192.png?v=1.6.19',
+  './fonts/plus-jakarta-sans-latin.woff2',
+  './fonts/plus-jakarta-sans-latin-ext.woff2',
+  './icons/icon-192.png?v=1.6.20',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-96.png',
   './icons/trw-logo.png',
-  './icons/trw-icon.svg?v=1.6.19'
+  './icons/trw-icon.svg?v=1.6.20'
 ];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -31,8 +33,13 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(fetch(event.request).then((response) => {
     if (response && response.status === 200) {
       const copy = response.clone();
-      caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+      event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {}));
     }
     return response;
-  }).catch(() => caches.match(event.request).then((response) => response || caches.match('./index.html'))));
+  }).catch(async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(event.request);
+    if (cached) return cached;
+    return event.request.mode === 'navigate' ? (await cache.match('./index.html') || Response.error()) : Response.error();
+  }));
 });
