@@ -2,5 +2,5 @@
 window.TRW_CONFIG = {
   API_URL: 'https://script.google.com/macros/s/AKfycby7P8m0ZDyIKuSHOmMcpGxBMzbSNo52ijwu17a3TycE5QRcLeoRSebE4lxkp8zUdxzyNQ/exec',
   APP_NAME: 'TRW Direct-to-Retailer',
-  BUILD: '1.6.21'
+  BUILD: '1.6.22'
 };

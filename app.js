@@ -646,12 +646,13 @@
   function shell(content) {
     const user = state.user || {};
     const role = user.role || '';
-    const navigation = navButton('home','Beranda') + navButton('outlets','Outlet') + navButton('reports','Laporan') + navButton('more','Menu');
+    const homeLabel = canAccessFmReports() ? 'Ringkasan' : 'Beranda';
+    const navigation = navButton('home',homeLabel) + navButton('outlets','Outlet') + navButton('reports','Laporan') + navButton('more','Menu');
     const shellClasses = 'app-shell' + (state.sidebarCollapsed ? ' sidebar-collapsed' : '');
     const initial = esc((user.full_name || user.username || 'U').trim().charAt(0).toUpperCase());
 
     let sidebarNav =
-      sidebarLink('home', 'Beranda', 'home', ['home', 'nooForm', 'input']) +
+      sidebarLink('home', homeLabel, 'home', ['home', 'nooForm', 'input']) +
       sidebarLink('outlets', 'Outlet & Prospect', 'outlets', undefined, 'Outlet') +
       sidebarLink('reports', 'Laporan & Evidence', 'reports', ['reports', 'visitReview'], 'Laporan');
 
@@ -1272,7 +1273,7 @@
   }
 
   function dashboardLead(title, subtitle, right = '') {
-    const executive = canAccessFmReports() ? '<a class="btn btn-plain" href="./executive/">Executive Dashboard</a>' : '';
+    const executive = canAccessFmReports() ? '<a class="btn btn-plain" href="./executive/">Beranda Executive</a>' : '';
     const actions = executive ? '<div class="row">' + right + executive + '</div>' : right;
     return '<div class="dashboard-lead bento-card">' + pageHead(title, subtitle, actions) +
       '<div class="dashboard-highlights" data-bento-highlights>' + dashboardHighlights() + '</div></div>';
@@ -2000,7 +2001,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.21</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.22</p>';
   }
 
   function usersPage() {
@@ -2552,7 +2553,17 @@
     state.outletBrowse = null;
     state.outletQuery = '';
     state.outletFilter = 'all';
-    stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null); render(); }
+    stopFmLocationTracking();
+    if (localStorage.getItem(STORE.token) === state.token) {
+      localStorage.removeItem(STORE.token);
+      localStorage.removeItem(STORE.user);
+    }
+    state.token = '';
+    state.user = null;
+    state.page = 'home';
+    state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null);
+    render();
+  }
   async function loginSubmit(form) {
     const username = fieldVal(form, 'username');
     const password = form.elements.namedItem('password').value;
@@ -2563,6 +2574,10 @@
     if (!result || !result.token || !result.user) throw new Error('Respons login tidak valid. Pastikan Code.gs dan deployment sudah diperbarui.');
     state.token = result.token; state.user = result.user; state.page = 'home';
     localStorage.setItem(STORE.token, state.token); localStorage.setItem(STORE.user, JSON.stringify(state.user));
+    if (canAccessFmReports()) {
+      location.replace('./executive/');
+      return;
+    }
     toast('Login berhasil. Memuat data di latar belakang…', 'ok');
     if (state.user.role === 'FM') startFmLocationTracking();
     render();
@@ -3391,8 +3406,20 @@
   window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (['outlets','beatplan'].includes(state.page)) loadOutletCatalog(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
   window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.page === 'beatplan') renderBeatPicker(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
 
+  function checkSharedLogout() {
+    if (canAccessFmReports() && localStorage.getItem(STORE.token) !== state.token) signOutLocal();
+  }
+  window.addEventListener('storage', (event) => {
+    if (event.storageArea === localStorage && (event.key === STORE.token || event.key === null)) checkSharedLogout();
+  });
+  window.addEventListener('pageshow', checkSharedLogout);
+
   async function init() {
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('./sw.js').catch(() => {});
+    if (state.token && canAccessFmReports() && navigator.onLine && new URLSearchParams(location.search).get('view') !== 'operasional') {
+      location.replace('./executive/');
+      return;
+    }
     try { await updateQueueState(); } catch (_) {}
     if (state.token && state.user) {
       if (state.user.role === 'FM') startFmLocationTracking();

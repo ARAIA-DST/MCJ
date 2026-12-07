@@ -1,6 +1,6 @@
 const scope = new URL(self.registration.scope);
 const PREFIX = 'trw-executive-shell:' + encodeURIComponent(scope.pathname) + ':';
-const CACHE = PREFIX + 'v1.0.1-integrated';
+const CACHE = PREFIX + 'v1.0.2-integrated';
 const shell = new URL('./index.html', scope).href;
 const assets = ['./','./index.html','./manifest.json','./sw.js','../config.js'].map((path) => new URL(path,scope).href);
 self.addEventListener('install',(event)=>{
