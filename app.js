@@ -69,6 +69,7 @@
   const tabletNavigation = window.matchMedia('(min-width: 768px) and (max-width: 1199px)');
   let renderedView = '';
   let homeToken;
+  let logoutInProgress = false;
   let dbPromise = null;
   const postWaiters = new Map();
 
@@ -231,7 +232,7 @@
     options = options || {};
     if (!hasAPI()) throw new Error('URL Apps Script belum dipasang. Isi frontend/config.js dengan URL /exec hasil deployment.');
     const timeout = Number(options.timeout) || 25000;
-    const query = Object.assign({}, params, { action: action, token: state.token, _: Date.now() });
+    const query = Object.assign({}, params, { action: action, token: options.token ?? state.token, _: Date.now() });
 
     // Channel 1: fetch with credentials:'omit' (clean, anonymous, no Google multi-account cookie redirect)
     if (typeof fetch === 'function') {
@@ -338,7 +339,7 @@
         if (complete || pollInFlight) return;
         pollInFlight = true;
         try {
-          const status = await apiGet('bridgeStatus', { rid: rid, proof: proof }, { timeout: 7000 });
+          const status = await apiGet('bridgeStatus', { rid: rid, proof: proof }, { timeout: 7000, token: '' });
           if (status && status.ready && Object.prototype.hasOwnProperty.call(status, 'result')) {
             finish(status.result);
             return;
@@ -360,13 +361,9 @@
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
         body: JSON.stringify(payload)
-      }).then(() => {
-        if (!complete) pollTimer = setTimeout(pollStatus, 250);
       }).catch(() => {
-        if (!complete) pollTimer = setTimeout(pollStatus, 400);
+        // The server may already have received the POST. Keep checking its result.
       });
-
-      // Start polling immediately as well (the POST may already be processed)
       pollTimer = setTimeout(pollStatus, 500);
     });
   }
@@ -785,12 +782,20 @@
     setupVisitConditionals();
     renderBeatPicker(true);
     if (isExecutiveHome) {
-      homeToken = state.token;
+      const token = state.token;
+      homeToken = token;
       window.TRWHome.mount($('.trw-home', APP), {
-        get: apiGet,
+        token,
+        role: state.user.role,
+        get: (action, params, options) => apiGet(action, params, { ...options, token }),
         post: apiPost,
         notify: toast,
-        expired: () => { if (state.token === homeToken) { signOutLocal(); toast('Sesi berakhir. Login kembali.', 'bad'); } }
+        expired: () => {
+          if (state.token === token && !logoutInProgress) {
+            signOutLocal();
+            toast('Sesi berakhir. Login kembali.', 'bad');
+          }
+        }
       });
     } else initDashboardMap();
     syncDashboardPolling();
@@ -2041,7 +2046,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.23</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.24</p>';
   }
 
   function usersPage() {
@@ -2503,15 +2508,69 @@
     } catch (error) { showError(error); }
   }
 
+  async function refreshExecutiveAttendance(reportError = false) {
+    if (state.user?.role !== 'ADMIN' || !navigator.onLine) return;
+    const token = state.token;
+    try {
+      const attendance = await apiGet('attendance');
+      if (state.token !== token || logoutInProgress) return;
+      state.attendance = attendance;
+      await restoreOpenAttendance(attendance, token);
+      if (state.token === token && state.page === 'home' && !logoutInProgress) render();
+    } catch (error) {
+      if (state.token !== token || logoutInProgress) return;
+      if (/Sesi berakhir|Sesi tidak ditemukan|Akun tidak aktif/i.test(error.message || '')) {
+        signOutLocal();
+        toast('Sesi berakhir. Login kembali.', 'bad');
+      } else if (reportError) showError(error);
+    }
+  }
+
+  async function restoreOpenAttendance(attendance, token) {
+    const queue = await queueAll().catch(() => []);
+    if (state.token !== token || !state.user) return;
+    const userId = state.user.user_id;
+    const saved = readJson(localStorage.getItem(STORE.openAttendance), null);
+    const local = saved?.user_id === userId ? saved : null;
+    let open = attendance.openAttendance || null;
+    const pending = queue.filter((item) => {
+      const owner = item.owner_user_id || item.payload?.user_id;
+      const id = item.payload?.attendance_id;
+      return owner ? owner === userId : id && (id === open?.attendance_id || id === local?.attendance_id);
+    });
+    const pendingCheckouts = new Set(pending.filter((item) => item.action === 'checkout').map((item) => item.payload.attendance_id));
+    const pendingCheckin = pending.filter((item) => item.action === 'checkin').at(-1);
+    if (open && pendingCheckouts.has(open.attendance_id)) open = null;
+    if (!open && pendingCheckin && !pendingCheckouts.has(pendingCheckin.payload.attendance_id)) {
+      open = { attendance_id: pendingCheckin.payload.attendance_id, outlet_id: pendingCheckin.payload.outlet_id || '',
+        checkin_at: pendingCheckin.payload.at, status: 'OPEN', user_id: userId, pending: true };
+    }
+    if (!open && local && !pendingCheckouts.has(local.attendance_id)) open = local;
+    state.openAttendance = open;
+    if (open) {
+      localStorage.setItem(STORE.openAttendance, JSON.stringify(open));
+      await metaPut('openAttendance', open).catch(() => {});
+    } else {
+      localStorage.removeItem(STORE.openAttendance);
+      await metaDelete('openAttendance').catch(() => {});
+    }
+  }
+
   async function refreshAll(showToast = true) {
     if (!state.token || !state.user) return;
+    const token = state.token;
     try {
       if (!state.outletList || !state.outletList.length) {
-        state.dashboard = await metaGet('dashboard') || state.dashboard;
-        state.outletList = await metaGet('outlets') || state.outletList;
-        state.reports = await metaGet('reports') || state.reports;
-        state.attendance = await metaGet('attendance') || state.attendance;
-        if (state.user.role === 'FM') state.fmRoute = await metaGet('fmRoute') || state.fmRoute;
+        const role = state.user.role;
+        const keys = ['dashboard', 'outlets', 'reports', 'attendance'];
+        if (role === 'FM') keys.push('fmRoute');
+        const [dashboard, outlets, reports, attendance, fmRoute] = await Promise.all(keys.map(metaGet));
+        if (state.token !== token || logoutInProgress) return;
+        state.dashboard = dashboard || state.dashboard;
+        state.outletList = outlets || state.outletList;
+        state.reports = reports || state.reports;
+        state.attendance = attendance || state.attendance;
+        if (fmRoute) state.fmRoute = fmRoute;
         render();
       }
 
@@ -2527,6 +2586,7 @@
         requests.push(apiGet('beatPlan').catch(() => ({ items: [] })));
       }
       const results = await Promise.all(requests);
+      if (state.token !== token || logoutInProgress) return;
       const dashboard = results[0], outlets = results[1], reports = results[2], attendance = results[3];
       const fmRoute = state.user.role === 'FM' ? results[4] : null;
 
@@ -2539,6 +2599,7 @@
 
       await Promise.all([metaPut('dashboard', dashboard), metaPut('outlets', outlets.items || []), metaPut('reports', reports), metaPut('attendance', attendance)]);
       if (fmRoute) await metaPut('fmRoute', fmRoute);
+      if (state.token !== token || logoutInProgress) return;
       if (!state.dashboard?.updatedAt || Date.parse(dashboard.updatedAt) >= Date.parse(state.dashboard.updatedAt)) {
         state.dashboard = dashboard;
         state.liveDashboardVisits = null;
@@ -2549,23 +2610,13 @@
       }
       state.outletList = outlets.items || []; state.reports = reports; state.attendance = attendance;
       if (fmRoute) state.fmRoute = fmRoute;
-      const queue = await queueAll();
-      const pendingCheckouts = new Set(queue.filter((i) => i.action === 'checkout').map((i) => i.payload.attendance_id));
-      const pendingCheckins = queue.filter((i) => i.action === 'checkin').slice(-1)[0];
-      let open = attendance.openAttendance || null;
-      if (open && pendingCheckouts.has(open.attendance_id)) open = null;
-      if (!open && pendingCheckins && !pendingCheckouts.has(pendingCheckins.payload.attendance_id)) open = { attendance_id: pendingCheckins.payload.attendance_id, outlet_id: pendingCheckins.payload.outlet_id || '', checkin_at: pendingCheckins.payload.at, status: 'OPEN', user_id: state.user.user_id, pending: true };
-      if (!open) {
-        const localOpen = readJson(localStorage.getItem(STORE.openAttendance), null);
-        if (localOpen && localOpen.user_id === state.user.user_id && !pendingCheckouts.has(localOpen.attendance_id)) open = localOpen;
-      }
-      state.openAttendance = open;
-      if (open) { localStorage.setItem(STORE.openAttendance, JSON.stringify(open)); await metaPut('openAttendance', open); }
-      else { localStorage.removeItem(STORE.openAttendance); await metaDelete('openAttendance'); }
+      await restoreOpenAttendance(attendance, token);
+      if (state.token !== token || logoutInProgress) return;
       if (showToast) toast('Data terbaru berhasil dimuat.', 'ok');
       render();
       if (showToast) loadMapDirectory(true);
     } catch (error) {
+      if (state.token !== token || logoutInProgress) return;
       if (/Sesi berakhir|Sesi tidak ditemukan|Akun tidak aktif/i.test(error.message || '')) { signOutLocal(); toast('Sesi berakhir. Login kembali.', 'bad'); }
       else if (showToast) showError(error);
       render();
@@ -2576,7 +2627,14 @@
     $('.visit-read-dialog')?.close();
     state.visitReview = { filters: {}, offset: 0, data: null, loading: false, error: '' };
     state.clientExportRange = null;
+    window.TRWHome?.clear();
     state.dashboard = null;
+    state.reports = null;
+    state.attendance = null;
+    state.outletList = [];
+    state.users = [];
+    state.beatPlan = [];
+    state.fmRoute = null;
     state.fmLocations = null;
     state.liveMapUpdatedAt = '';
     state.liveDashboardVisits = null;
@@ -2593,25 +2651,55 @@
     state.outletBrowse = null;
     state.outletQuery = '';
     state.outletFilter = 'all';
-    stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = readJson(localStorage.getItem(STORE.openAttendance), null); render(); }
+    stopFmLocationTracking(); state.token = ''; state.user = null; localStorage.removeItem(STORE.token); localStorage.removeItem(STORE.user); state.page = 'home'; state.openAttendance = null; render(); }
   async function loginSubmit(form) {
     const username = fieldVal(form, 'username');
     const password = form.elements.namedItem('password').value;
 
-    // Login via GET + fetch(credentials:'omit'): fast, no cookies, works everywhere
-    const result = await apiGet('login', { username: username, password: password }, { timeout: 15000 });
+    const result = await apiPost('login', { username, password }, { allowQueue: false });
 
     if (!result || !result.token || !result.user) throw new Error('Respons login tidak valid. Pastikan Code.gs dan deployment sudah diperbarui.');
     state.token = result.token; state.user = result.user; state.page = 'home';
     localStorage.setItem(STORE.token, state.token); localStorage.setItem(STORE.user, JSON.stringify(state.user));
-    toast('Login berhasil. Memuat data di latar belakang…', 'ok');
-    if (state.user.role === 'FM') startFmLocationTracking();
-    render();
-    updateQueueState().catch(() => {});
-    refreshAll(false).catch((error) => {
-      console.warn('Background refresh failed:', error);
-      toast('Anda sudah login. Sebagian data belum termuat; coba Muat Ulang Data.', 'bad');
-    });
+    toast('Login berhasil.', 'ok');
+    startSession();
+  }
+
+  async function logout() {
+    if (!state.token || logoutInProgress) return;
+    logoutInProgress = true;
+    if (state.openAttendance && !await confirmAction('Keluar dari aplikasi?', 'Kehadiran Anda tetap aktif sampai Anda melakukan Check Out.', 'Keluar')) {
+      logoutInProgress = false;
+      return;
+    }
+    const token = state.token;
+    window.TRWHome?.unmount();
+    stopFmLocationTracking();
+    APP.inert = true;
+    const feedback = document.createElement('div');
+    feedback.className = 'logout-feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.innerHTML = '<div class="logout-panel"><span class="logout-spinner" aria-hidden="true"></span><strong>Keluar dari aplikasi…</strong></div>';
+    document.body.append(feedback);
+    const serverLogout = navigator.onLine ? apiGet('logout', {}, { timeout: 6500, token })
+      .catch(() => bridgePost({ action: 'logout', token, request_id: uid('REQ') }))
+      .then(() => true, () => false) : Promise.resolve(false);
+    try {
+      const animation = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
+      let deadline;
+      const [confirmed] = await Promise.all([
+        Promise.race([serverLogout, new Promise((resolve) => { deadline = setTimeout(() => resolve(false), 2200); })]),
+        new Promise((resolve) => setTimeout(resolve, animation))
+      ]);
+      clearTimeout(deadline);
+      if (state.token === token) signOutLocal();
+      toast(confirmed ? 'Logout aplikasi berhasil.' : 'Anda sudah keluar dari perangkat ini.', 'ok');
+    } finally {
+      feedback.remove();
+      APP.inert = false;
+      logoutInProgress = false;
+      APP.querySelector('[name="username"]')?.focus({ preventScroll: true });
+    }
   }
 
   function downloadBlob(filename, blob) {
@@ -2690,7 +2778,7 @@
     const isClientExport = type === 'exportClient';
     if (isClientExport && state.clientExporting) return;
     if (isClientExport) state.clientExporting = true;
-    setBusy(form, true, isClientExport ? 'Menyiapkan Excel…' : undefined);
+    setBusy(form, true, type === 'login' ? 'Memverifikasi akun…' : isClientExport ? 'Menyiapkan Excel…' : undefined);
     try {
       if (type === 'login') await loginSubmit(form);
       else if (isClientExport) await exportClientReport(form);
@@ -3148,6 +3236,10 @@
           await loadVisitReview(state.visitReview.filters, state.visitReview.offset);
           return;
         }
+        if (state.page === 'home' && canAccessFmReports() && homeToken === state.token) {
+          await Promise.all([window.TRWHome.refresh(), refreshExecutiveAttendance(true)]);
+          return;
+        }
         await refreshAll(true);
         if (state.page === 'outlets' || state.page === 'beatplan') await loadOutletCatalog(true);
         if (state.page === 'outlets') await requestOutletPage(state.outletBrowse?.offset || 0);
@@ -3231,10 +3323,7 @@
       else if (act === 'checkout') await attendanceAction('checkout');
       else if (act === 'sync') await syncQueue();
       else if (act === 'logout') {
-        const open = state.openAttendance;
-        if (open && !await confirmAction('Keluar dari aplikasi?', 'Kehadiran Anda tetap aktif sampai Anda melakukan Check Out.', 'Keluar')) return;
-        try { await apiGet('logout').catch(() => apiPost('logout',{}, {allowQueue:false})); } catch (_) {}
-        signOutLocal(); toast('Logout aplikasi berhasil.','ok');
+        await logout();
       }
       else if (act === 'outlet-filter') {
         state.outletFilter = button.dataset.filter || 'all';
@@ -3432,14 +3521,20 @@
   window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (['outlets','beatplan'].includes(state.page)) loadOutletCatalog(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });
   window.addEventListener('offline', () => { state.online = false; updateNetworkBadge(); loadMapDirectory(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.page === 'beatplan') renderBeatPicker(); toast('Offline. Data lapangan yang didukung akan disimpan di perangkat.'); });
 
+  function startSession() {
+    const saved = readJson(localStorage.getItem(STORE.openAttendance), null);
+    state.openAttendance = saved?.user_id === state.user.user_id ? saved : null;
+    if (state.user.role === 'FM') startFmLocationTracking();
+    render();
+    if (canAccessFmReports() && hasAPI() && window.TRWHome) refreshExecutiveAttendance();
+    else refreshAll(false).catch(() => {});
+  }
+
   async function init() {
     if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('./sw.js').catch(() => {});
     try { await updateQueueState(); } catch (_) {}
-    if (state.token && state.user) {
-      if (state.user.role === 'FM') startFmLocationTracking();
-      try { await refreshAll(false); }
-      catch (_) { render(); }
-    } else render();
+    if (state.token && state.user) startSession();
+    else render();
   }
   init();
 })();

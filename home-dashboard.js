@@ -1,6 +1,8 @@
 (() => {
   'use strict';
-  let stopActive;
+  const SUMMARY_INTERVAL_MS = 30000;
+  let activeView;
+  let sessionCache;
   window.TRWHome = {
     markup: '<section class="trw-home" aria-label="Beranda TRW">'+String.raw`<div class="home-load" id="trwh-load" role="status">Memuat data Beranda…</div><div id="trwh-content" hidden>
     <form class="filter-strip bento-card" id="trwh-filters" aria-label="Filter dashboard">
@@ -23,6 +25,7 @@
       <section class="bento-card col-7" id="trwh-live-map">
         <div class="section-head"><div><div class="eyebrow">FIELD EXECUTION</div><h2>Live FM Map</h2></div><span id="trwh-map-status" class="status neutral">Menyiapkan peta</span></div>
         <div class="map-frame"><div id="trwh-map" aria-label="Peta lokasi outlet dan petugas"></div><div id="trwh-fm-strip" class="fm-strip" aria-label="Posisi petugas lapangan"></div></div>
+        <p id="trwh-map-notice" class="map-notice" role="status" hidden></p>
         <label class="map-filter">Tampilkan pin<select id="trwh-map-type"><option value="">Semua</option><option value="qual">Qualified</option><option value="visited">Visited</option><option value="closed">Store Closed</option><option value="planned">Planned</option><option value="fm">FM saja</option></select></label>
         <div class="map-legend" aria-label="Legenda peta"><span><i class="legend qualified"></i>Qualified</span><span><i class="legend visited"></i>Visited</span><span><i class="legend closed"></i>Store Closed</span><span><i class="legend planned"></i>Planned</span><span><i class="legend fm"></i>Petugas FM</span></div>
       </section>
@@ -41,7 +44,7 @@
       </section>
       <section class="bento-card col-4">
         <div class="section-head"><div><div class="eyebrow">FUNNEL &amp; UNMET DEMAND</div><h2>Konversi &amp; SKU</h2></div></div>
-        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.23" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1"></iframe><div id="trwh-funnel-fallback"></div></div>
+        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.24" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1" loading="lazy"></iframe><div id="trwh-funnel-fallback"></div></div>
         <div id="trwh-sku-demand"></div>
       </section>
       <section class="bento-card col-4">
@@ -73,14 +76,19 @@
         <div id="trwh-audit"></div>
       </section>
     </div></div><dialog id="trwh-modal" aria-labelledby="trwh-modal-title"><div class="dialog-handle" aria-hidden="true"></div><div class="section-head"><h2 id="trwh-modal-title"></h2><form method="dialog"><button class="icon-button" aria-label="Tutup detail" id="trwh-modal-close">Tutup</button></form></div><div id="trwh-modal-body"></div></dialog>`+'</section>',
-    unmount() { if(stopActive)stopActive();stopActive=null; },
+    unmount() { activeView?.stop(); activeView=null; },
+    clear() { this.unmount(); sessionCache=null; },
+    refresh() { return activeView?.refresh(); },
     mount(root,host) {
       if(!root)return;
       this.unmount();
-      stopActive=run(root,host);
+      if(sessionCache?.token!==host.token || sessionCache.role!==host.role) {
+        sessionCache={token:host.token,role:host.role,data:null,selection:null,mapView:null,mapType:'',fetchedAt:0,pending:null,mapPending:null};
+      }
+      activeView=run(root,host,sessionCache);
     }
   };
-  function run(root,host) {
+  function run(root,host,cache) {
     const SEGMENTS = ['Retail','Semi Grosir','Grosir'];
     const LEAD_STATUS = ['Pending','Contacted','Pricelist Sent','Closed'];
     const PHOTO_TYPES = [['before','POSM Before'],['after','POSM After'],['front','Outlet Front'],['inside','Outlet Inside']];
@@ -112,7 +120,8 @@
       return /^62\d{8,13}$/.test(digits) ? link('https://wa.me/' + digits, 'WhatsApp', 'MessageCircle') + link('tel:+' + digits, 'Telepon', 'Phone') : '';
     };
 
-    const state={role:null,data:null,index:new Map(),selection:null,busy:false,mapBusy:false,photoRun:0};
+    const state={role:null,data:null,index:new Map(),selection:cache.selection,busy:false,mapBusy:false,photoRun:0};
+    $('map-type').value=cache.mapType;
     const notify=(msg)=>{ if(root.isConnected)host.notify(msg); };
     function fillFilters(reset = false) {
       const {from,to} = state.data.window;
@@ -123,8 +132,9 @@
       html('city',option('','Semua wilayah')+cityValues.map(value=>option(value,value)).join(''));
       html('segment',option('','Semua segmen')+SEGMENTS.map(value=>option(value,value)).join(''));
       const selection=!reset && previous ? previous : {from:offsetDay(state.data.asOf,-29),to:state.data.asOf,city:'',segment:''};
-      $('from').value=[from,selection.from].sort().at(-1);
-      $('to').value=[to,selection.to].sort()[0];
+      const clamp=(value)=>[from,value,to].sort()[1];
+      $('from').value=clamp(selection.from);
+      $('to').value=clamp(selection.to);
       $('city').value=cityValues.includes(selection.city)?selection.city:'';
       $('segment').value=SEGMENTS.includes(selection.segment)?selection.segment:'';
       $('to').setCustomValidity('');
@@ -373,10 +383,20 @@
     const pins=new Map(), agents=new Map();
     function initMap() {
       if(map || typeof L==='undefined') return;
-      map=L.map($('map'),{scrollWheelZoom:false,maxZoom:19}).setView([-6.22,106.84],11);
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{
-        subdomains:'abcd',maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-      }).addTo(map);
+      map=L.map($('map'),{scrollWheelZoom:false,maxZoom:19})
+        .setView(cache.mapView?.center||[-6.22,106.84],cache.mapView?.zoom??11);
+      mapBoundsSet=Boolean(cache.mapView);
+      let tileFailures=0;
+      const notice=$('map-notice');
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+        maxZoom:19,referrerPolicy:'strict-origin-when-cross-origin',
+        attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+      }).on('loading',()=>{tileFailures=0;})
+        .on('tileerror',()=>{tileFailures++;})
+        .on('load',()=>{
+          notice.hidden=tileFailures===0;
+          notice.textContent=tileFailures?'Sebagian latar peta belum tersedia. Pin tetap bisa dibuka.':'';
+        }).addTo(map);
       pinLayer=L.layerGroup().addTo(map);
       fmLayer=L.layerGroup().addTo(map);
     }
@@ -555,37 +575,52 @@
     const controller=new AbortController();
     const alive=()=>!stopped&&root.isConnected;
     function showLoad(text,retry=false) {
+      $('load').hidden=!text;
       html('load',e(text)+(retry?' <button class="button subtle" type="button" data-action="sync">Coba lagi</button>':''));
+    }
+    function applySnapshot(data) {
+      state.role=data.role;
+      state.data=data;
+      state.index=new Map(data.outlets.map(item=>[item.key,item]));
+      fillFilters(!state.selection);
+      $('content').hidden=false;
+      showLoad('');
+      paint();
+    }
+    function requestSnapshot() {
+      if(!cache.pending) {
+        cache.pending=host.get('executiveDashboard',{from:offsetDay(day(),-89),to:offsetDay(day(),3)},{timeout:30000})
+          .then(data=>{
+            if(data.role && data.role!==host.role) throw new Error('Sesi berakhir. Silakan login kembali.');
+            if(!data.role || !Array.isArray(data.outlets) || !Array.isArray(data.visits) ||
+                !Array.isArray(data.plans) || !data.window) throw new Error('Data Beranda belum lengkap.');
+            cache.data=data;
+            cache.fetchedAt=now();
+            return data;
+          }).finally(()=>{cache.pending=null;});
+      }
+      return cache.pending;
     }
     function onSessionError(error) {
       if(!/sesi berakhir|sesi tidak ditemukan|akun tidak aktif/i.test(String(error?.message||'')))return false;
       host.expired();
       return true;
     }
-    async function syncDashboard({manual=false}={}) {
+    async function syncDashboard() {
       if(stopped||state.busy||document.hidden||!navigator.onLine)return;
       state.busy=true;
       const button=root.querySelector('#trwh-filters [data-action="sync"]');
       button.disabled=true;
       button.textContent='Memuat…';
       try {
-        const data=await host.get('executiveDashboard',{from:offsetDay(day(),-89),to:offsetDay(day(),3)},{timeout:30000});
-        if(!alive())return;
-        if(!['CLIENT','ADMIN'].includes(data.role) || !Array.isArray(data.outlets)||!Array.isArray(data.visits)||!Array.isArray(data.plans)||!data.window) {
-          throw new Error('Data Beranda belum lengkap.');
-        }
-        state.role=data.role;
-        state.data=data;
-        state.index=new Map(data.outlets.map(item=>[item.key,item]));
-        fillFilters(!state.selection);
-        $('content').hidden=false;
-        showLoad('');
-        paint();
+        const data=await requestSnapshot();
+        if(alive())applySnapshot(data);
       } catch(error) {
         if(!alive()||onSessionError(error))return;
         if(/akses tidak diizinkan/i.test(String(error?.message||''))) {
           $('content').hidden=true;
           state.data=null;
+          cache.data=null;
           showLoad('Akses Beranda tersedia untuk akun Client dan Admin.');
         } else if(!state.data) {
           showLoad(/tidak dikenali/i.test(String(error?.message||''))?
@@ -604,9 +639,16 @@
       if(!alive()||!state.data||state.mapBusy||state.busy||document.hidden||!navigator.onLine)return;
       state.mapBusy=true;
       try {
-        const update=await host.get('executiveLiveFm',{}, {timeout:6500});
-        if(!alive()||!state.data||!Array.isArray(update.items))return;
-        state.data.fms=update.items;
+        if(!cache.mapPending) {
+          const snapshot=cache.data;
+          cache.mapPending=host.get('executiveLiveFm',{}, {timeout:6500}).then(update=>{
+            if(cache.data!==snapshot || !Array.isArray(update.items))return false;
+            snapshot.fms=update.items;
+            return true;
+          }).finally(()=>{cache.mapPending=null;});
+        }
+        const changed=await cache.mapPending;
+        if(!alive()||!state.data||!changed)return;
         if(lastFilter)renderMap(lastFilter,{outlets:false});
       } catch(error) {if(alive()&&!onSessionError(error))$('map-status').textContent='Posisi terakhir';}
       finally {state.mapBusy=false;}
@@ -618,7 +660,7 @@
       const actions={
         'focus-fm':()=>{const item=agents.get(key);if(item&&map){map.setView(item.marker.getLatLng(),Math.max(map.getZoom(),14));item.marker.openPopup();}},
         proof:()=>openProof(key), route:()=>openRoute(key), assign:()=>openAssignment(key), 'choose-lead':()=>openAssignment(''),
-        sync:()=>syncDashboard({manual:true})
+        sync:syncDashboard
       };
       actions[action.dataset.action]?.();
     },{signal:controller.signal});
@@ -653,7 +695,10 @@
       }
     },{signal:controller.signal});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(state.data)updateMap();else syncDashboard();}},{signal:controller.signal});
-    if(navigator.onLine)syncDashboard();else showLoad('Sambungkan internet untuk memuat Beranda.');
+    if(cache.data) applySnapshot(cache.data);
+    if(!navigator.onLine) showLoad(cache.data?'Offline · Menampilkan data Beranda terakhir.':'Sambungkan internet untuk memuat Beranda.');
+    else if(!cache.data || now()-cache.fetchedAt>=SUMMARY_INTERVAL_MS) syncDashboard();
+    else updateMap();
     $('funnel').addEventListener('load',sendChart,{signal:controller.signal});
     window.addEventListener('message',event=>{
       const frame=$('funnel');
@@ -662,14 +707,20 @@
       $('funnel-fallback').classList.add('chart-text-summary');
     },{signal:controller.signal});
     const mapTimer=setInterval(updateMap,5000);
-    const summaryTimer=setInterval(()=>{if(!$('modal').open)syncDashboard();},30000);
-    return ()=>{
-      stopped=true;
-      controller.abort();
-      clearInterval(mapTimer);
-      clearInterval(summaryTimer);
-      map?.remove();
-      if($('modal').open)$('modal').close();
+    const summaryTimer=setInterval(()=>{if(!$('modal').open)syncDashboard();},SUMMARY_INTERVAL_MS);
+    return {
+      refresh:syncDashboard,
+      stop(){
+        stopped=true;
+        cache.selection=state.selection;
+        cache.mapType=$('map-type').value;
+        if(map&&mapBoundsSet)cache.mapView={center:map.getCenter(),zoom:map.getZoom()};
+        controller.abort();
+        clearInterval(mapTimer);
+        clearInterval(summaryTimer);
+        map?.remove();
+        if($('modal').open)$('modal').close();
+      }
     };
 
   }
