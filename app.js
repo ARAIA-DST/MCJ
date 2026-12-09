@@ -11,6 +11,8 @@
   const BEAT_ASSIGNMENT_LIMIT = 20;
   const QUEUE_MAX_ITEMS = 150;
   const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
+  const VISIT_PHOTO_MAX_BYTES = 320000;
+  const VISIT_PAYLOAD_MAX_CHARS = 2900000;
   const FM_POSITION_INTERVAL = 5000;
   const FM_POSITION_HEARTBEAT = 30000;
   const FM_POSITION_STALE = 90000;
@@ -441,18 +443,26 @@
       document.body.appendChild(input); input.click();
     });
   }
-  function compressPhoto(file) {
+  function compressPhoto(file, byteLimit = 640000) {
     return new Promise((resolve, reject) => {
       if (!file || !/^image\//i.test(file.type)) { reject(new Error('File bukan gambar.')); return; }
       const objectUrl = URL.createObjectURL(file); const img = new Image();
       img.onload = () => {
         try {
-          let max = 1280; let scale = Math.min(1, max / Math.max(img.width, img.height));
-          let canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale));
-          let ctx = canvas.getContext('2d', { alpha: false }); ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          let dataUrl = canvas.toDataURL('image/jpeg', 0.68);
-          if (dataUrl.length * 0.75 > 600000) { max = 1024; scale = Math.min(1, max / Math.max(img.width, img.height)); canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale)); ctx = canvas.getContext('2d', { alpha: false }); ctx.drawImage(img, 0, 0, canvas.width, canvas.height); dataUrl = canvas.toDataURL('image/jpeg', 0.56); }
-          if (dataUrl.length * 0.75 > 640000) throw new Error('Ukuran foto masih terlalu besar. Coba foto ulang dengan pencahayaan lebih baik.');
+          const canvas = document.createElement('canvas');
+          const variants = [[1280, 0.68], [1024, 0.56]];
+          if (byteLimit === VISIT_PHOTO_MAX_BYTES) variants.push([800, 0.50]);
+          let dataUrl = '';
+          for (const [dimension, quality] of variants) {
+            const scale = Math.min(1, dimension / Math.max(img.width, img.height));
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            dataUrl = canvas.toDataURL('image/jpeg', quality);
+            if (dataUrl.length * 0.75 <= Math.min(byteLimit, 600000)) break;
+          }
+          if (dataUrl.length * 0.75 > byteLimit) throw new Error('Ukuran foto masih terlalu besar. Coba foto ulang dengan pencahayaan lebih baik.');
           resolve({ dataUrl: dataUrl, mimeType: 'image/jpeg', capturedAt: new Date().toISOString(), fileName: file.name || 'field-photo.jpg' });
         } catch (error) { reject(error); }
         finally { URL.revokeObjectURL(objectUrl); }
@@ -1353,6 +1363,10 @@
       mapCardHtml('dashboard-map') + '</div><div class="home-standards">' + notes + '</div></div>';
   }
 
+  function salesHandbookButton() {
+    return '<button type="button" class="btn btn-plain" data-act="open-sales-handbook">Buka TRW Sales Handbook</button>';
+  }
+
   function fmHomePage() {
     const route = state.fmRoute;
     const items = route && Array.isArray(route.items) ? route.items : [];
@@ -1423,7 +1437,10 @@
       activeNotice = '<div class="card bento-card fm-active-alert"><div><span class="eyebrow">Check In masih aktif</span><strong>' + esc(activeOutlet ? activeOutlet.outlet_name : (active.outlet_id || 'Outlet sebelumnya')) + '</strong><p>Check Out harus diselesaikan pada outlet yang sama sebelum memulai rute berikutnya.</p></div><button class="btn btn-primary" data-act="fm-checkout" data-outlet="' + esc(active.outlet_id || '') + '">Check Out sekarang</button></div>';
     }
 
-    return pageHead('Halo, ' + greeting, dateLabel, nooAction) + '<div class="fm-layout"><div>' + progressHtml + activeNotice + '</div>' +
+    const handbook = active ? '' : '<section class="card bento-card fm-handbook-card"><div><h2>TRW Sales Handbook</h2>' +
+      '<p class="muted small">Siapkan materi produk sebelum mulai kunjungan.</p></div>' + salesHandbookButton() + '</section>';
+
+    return pageHead('Halo, ' + greeting, dateLabel, nooAction) + '<div class="fm-layout"><div>' + progressHtml + activeNotice + handbook + '</div>' +
       '<section class="card bento-card fm-route-section"><div class="card-head"><div><h2>Rencana kunjungan</h2><p>' + fmtNum(total) + ' outlet ditugaskan</p></div></div>' +
       routeContent + '</section></div>';
   }
@@ -1602,10 +1619,12 @@
     if (!state.selectedOutlet) return pageHead('Kunjungan outlet','Pilih outlet terlebih dahulu.') + selectedOutletBlock();
     if (state.user.role === 'SPG') return pageHead('Form FM Visit','Modul ini hanya untuk FM, TL, PM, atau Admin.') + '<div class="card bento-card">Silakan pilih modul SPG Activation atau Interaction.</div>';
     
-    // The first four fields apply to every visit.
+    // These fields apply to visits for both open and closed stores.
     const visitSection = field('visit_type','1.1 Tipe Kunjungan','select',{required:true,blank:'Pilih tipe kunjungan',options:['Existing','New Prospect']}) +
       photoField('outlet','1.2 Foto Tampak Depan Toko','Wajib untuk bukti fisik dan seleksi toko.',true) +
       photoField('outlet_inside','1.3 Foto Tampak Dalam Toko','Wajib untuk melihat display dan stok toko.',true) +
+      photoField('outlet_surroundings','1.3a Foto jalan/sekitar','Opsional. Ambil foto akses jalan atau area sekitar outlet.') +
+      photoField('outlet_business_card','1.3b Foto Kartu Nama','Opsional. Ambil foto kartu nama apabila tersedia.') +
       field('store_status','1.4 Status Toko','select',{required:true,blank:'Pilih status toko',options:[{value:'OPEN',label:'Buka'},{value:'CLOSED',label:'Tutup'}]}) +
       '<fieldset class="visit-branch field-full" data-visit-branch="open" hidden disabled><div class="field-grid">' +
       field('visit_contact','1.5 Nama Pemilik / PIC Toko','text',{required:true,placeholder:'Nama pemilik atau kepala toko'}) +
@@ -1730,7 +1749,7 @@
       field('price_perception','5.12c Persepsi Harga TRW','select',{options:['Kompetitif','Sesuai pasar','Terlalu tinggi','Belum diketahui']}) +
       field('unmet_demand','5.13 Unmet Demand & Market Insight','textarea',{full:true,placeholder:'Kebutuhan SKU / ketersediaan barang / masukan toko yang belum terpenuhi…'});
 
-    return pageHead('Kunjungan & Kualifikasi Toko','Sesuai standar kuesioner resmi TRW (5 Bagian).') +
+    return pageHead('Kunjungan & Kualifikasi Toko','Sesuai standar kuesioner resmi TRW (5 Bagian).',salesHandbookButton()) +
       selectedOutletBlock() +
       (state.openAttendance ? '' : '<div class="notice warning">Wajib Check In dengan foto + GPS sebelum menyimpan kuesioner.</div>') +
       '<form data-form="visit" class="card bento-card">' +
@@ -1946,6 +1965,27 @@
     return dialog;
   }
 
+  async function openSalesHandbook() {
+    const token = state.token;
+    const dialog = showReadOnlyDialog('TRW Sales Handbook', '<p role="status">Memuat handbook…</p>');
+    dialog.classList.add('sales-handbook-dialog');
+    const content = $('.visit-dialog-content', dialog);
+    try {
+      if (!navigator.onLine) throw new Error('Sambungkan internet untuk membuka handbook.');
+      const { viewUrl, previewUrl } = await apiGet('salesHandbook');
+      if (!dialog.open || state.token !== token) return;
+      const view = /^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,200})\/view$/.exec(viewUrl);
+      if (!view || previewUrl !== 'https://drive.google.com/file/d/' + view[1] + '/preview') {
+        throw new Error('Tautan handbook tidak valid. Hubungi Admin.');
+      }
+      content.innerHTML = '<div class="form-actions"><a class="btn btn-primary" href="' + esc(viewUrl) +
+        '" target="_blank" rel="noopener noreferrer">Buka PDF di tab baru</a></div>' +
+        '<iframe class="sales-handbook-preview" title="Pratinjau TRW Sales Handbook" src="' + esc(previewUrl) + '"></iframe>';
+    } catch (error) {
+      if (dialog.open && state.token === token) content.textContent = error.message || 'Handbook belum bisa dibuka.';
+    }
+  }
+
   async function showVisitDetail(visitId) {
     if (!canAccessFmReports()) return;
     const token = state.token;
@@ -1970,7 +2010,8 @@
         ['Stok TRW', survey?.trw_stock], ['Kompetitor', survey?.competitor_brand],
         ['Kategori SKU', survey?.preferred_sku], ['Kebutuhan outlet', survey?.unmet_demand]
       ].filter(([, value]) => value !== undefined && value !== null && value !== '');
-      const kinds = [['OUTLET_FRONT', 'Foto tampak depan'], ['OUTLET_INSIDE', 'Foto tampak dalam']];
+      const kinds = [['OUTLET_FRONT', 'Foto tampak depan'], ['OUTLET_INSIDE', 'Foto tampak dalam'],
+        ['OUTLET_SURROUNDINGS', 'Foto jalan/sekitar'], ['OUTLET_BUSINESS_CARD', 'Foto Kartu Nama']];
       content.innerHTML = '<h3>' + esc(outlet.outlet_name || visit.visit_id) + '</h3><dl class="visit-facts">' +
         facts.map(([label, value]) => '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') +
         '</dl><div class="visit-photo-grid">' + kinds.map(([kind, label]) => '<figure class="visit-evidence"><figcaption>' +
@@ -2046,7 +2087,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.24</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.25</p>';
   }
 
   function usersPage() {
@@ -2212,6 +2253,9 @@
     const outlet = state.selectedOutlet;
     if (!attendance?.attendance_id) throw new Error('Lakukan Check In dengan foto dan GPS sebelum menyimpan survey.');
     if (!outlet) throw new Error('Pilih outlet terlebih dahulu.');
+    if (form.querySelector('[data-photo][aria-busy="true"]')) {
+      throw new Error('Tunggu sampai seluruh foto selesai diproses sebelum menyimpan.');
+    }
 
     const visitType = fieldVal(form, 'visit_type');
     const storeStatus = fieldVal(form, 'store_status');
@@ -2233,6 +2277,10 @@
       outlet_photo: { dataUrl: visitPhoto.dataUrl, mimeType: 'image/jpeg' },
       outlet_inside_photo: { dataUrl: insidePhoto.dataUrl, mimeType: 'image/jpeg' }
     };
+    const surroundings = formPhoto('outlet_surroundings');
+    const businessCard = formPhoto('outlet_business_card');
+    if (surroundings) visit.outlet_surroundings_photo = { dataUrl: surroundings.dataUrl, mimeType: 'image/jpeg' };
+    if (businessCard) visit.outlet_business_card_photo = { dataUrl: businessCard.dataUrl, mimeType: 'image/jpeg' };
     if (storeStatus === 'CLOSED') {
       await saveVisitQuestionnaire(visit);
       return;
@@ -2400,6 +2448,8 @@
         competitorId: uid('CMP'),
         outletEvidenceId: uid('EVD'),
         outletInsideEvidenceId: uid('EVD'),
+        surroundingsEvidenceId: uid('EVD'),
+        businessCardEvidenceId: uid('EVD'),
         posmBeforeEvidenceId: uid('EVD'),
         posmAfterEvidenceId: uid('EVD')
       };
@@ -2411,10 +2461,16 @@
     const ids = visitFlowIds();
     toast('Membaca lokasi GPS…');
     const geo = await getGeo();
-    const result = await apiPost('saveFullVisit', {
+    const request = {
       ...payload, ...geo, visit_id: ids.visitId, visit_at: new Date().toISOString(),
-      outlet_evidence_id: ids.outletEvidenceId, outlet_inside_evidence_id: ids.outletInsideEvidenceId
-    });
+      outlet_evidence_id: ids.outletEvidenceId, outlet_inside_evidence_id: ids.outletInsideEvidenceId,
+      outlet_surroundings_evidence_id: ids.surroundingsEvidenceId,
+      outlet_business_card_evidence_id: ids.businessCardEvidenceId
+    };
+    if (JSON.stringify(request).length > VISIT_PAYLOAD_MAX_CHARS) {
+      throw new Error('Total ukuran lampiran terlalu besar. Kurangi ukuran foto, lalu coba lagi.');
+    }
+    const result = await apiPost('saveFullVisit', request);
 
     state.visitFlow = null;
     state.photos = {};
@@ -3252,6 +3308,7 @@
       else if (act === 'visit-review-page') await loadVisitReview(state.visitReview.filters, Number(button.dataset.offset));
       else if (act === 'retry-visit-review') await loadVisitReview(state.visitReview.filters, state.visitReview.offset);
       else if (act === 'visit-detail') await showVisitDetail(button.dataset.id);
+      else if (act === 'open-sales-handbook') await openSalesHandbook();
       else if (act === 'refresh-reports') { await loadReports(); render(); toast('Laporan diperbarui.','ok'); }
       else if (act === 'refresh-users') { await loadUsers(); render(); }
       else if (act === 'toggle-ms') {
@@ -3509,13 +3566,32 @@
       return;
     }
     if (input && input.dataset && input.dataset.photo) {
-      const key = input.dataset.photo; const preview = $('[data-preview-for="' + key + '"]');
+      const key = input.dataset.photo;
+      const preview = $('[data-preview-for="' + key + '"]');
+      const file = input.files?.[0];
+      const photos = state.photos;
+      const current = () => state.photos === photos && input.files?.[0] === file && input.isConnected;
+      delete photos[key];
+      if (!file) {
+        input.removeAttribute('aria-busy');
+        if (preview) preview.innerHTML = '';
+        return;
+      }
+      input.setAttribute('aria-busy', 'true');
       try {
-        if (!input.files || !input.files[0]) { delete state.photos[key]; if (preview) preview.innerHTML=''; return; }
         if (preview) preview.innerHTML = '<div class="photo-meta">Mengompres foto…</div>';
-        const photo = await compressPhoto(input.files[0]); state.photos[key] = photo;
+        const photo = await compressPhoto(file, input.form?.dataset.form === 'visit' ? VISIT_PHOTO_MAX_BYTES : undefined);
+        if (!current()) return;
+        photos[key] = photo;
         if (preview) preview.innerHTML = '<img class="photo-preview" alt="Pratinjau ' + esc(key) + '" src="' + photo.dataUrl + '"><div class="photo-meta">Foto siap · ' + Math.round(photo.dataUrl.length * .75 / 1024) + ' KB</div>';
-      } catch (error) { delete state.photos[key]; if (preview) preview.innerHTML=''; showError(error); }
+      } catch (error) {
+        if (!current()) return;
+        if (preview) preview.textContent = 'Foto gagal diproses. Pilih ulang foto atau hapus pilihan.';
+        input.value = '';
+        showError(error);
+      } finally {
+        if (current() || !input.files?.length) input.removeAttribute('aria-busy');
+      }
     }
   });
   window.addEventListener('online', async () => { state.online = true; updateNetworkBadge(); loadMapDirectory(true); if (['outlets','beatplan'].includes(state.page)) loadOutletCatalog(true); if (state.page === 'outlets' && state.token) requestOutletPage(); if (state.token) { await updateQueueState(); if (state.queueCount) { toast('Koneksi kembali. Sinkronisasi antrean dimulai…', 'ok'); await syncQueue(); } else toast('Koneksi kembali. Semua data sudah tersinkron.', 'ok'); } });

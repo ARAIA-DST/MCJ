@@ -1015,3 +1015,20 @@ body:has(.modal[open]) { overflow: hidden; }
 }
 .not-found-card h1 { margin: 8px 0 12px; }
 .not-found-card .btn { display: inline-flex; margin-top: 12px; text-decoration: none; }
+
+.fm-handbook-card {
+  display: grid;
+  gap: 12px;
+  margin-top: var(--s4);
+  justify-items: start;
+}
+.fm-handbook-card h2 { margin: 0 0 4px; }
+.fm-handbook-card p { margin: 0; }
+.sales-handbook-preview {
+  display: block;
+  width: 100%;
+  height: min(56vh, 640px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}

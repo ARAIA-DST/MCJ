@@ -306,6 +306,8 @@
         posm: posm.get(key) || [], education: education.get(key) || [],
         front: evidenceCell(images, 'OUTLET_FRONT', 'Foto depan'),
         inside: evidenceCell(images, 'OUTLET_INSIDE', 'Foto dalam'),
+        checkinPhoto: evidenceCell(images, 'CHECKIN', 'Buka foto Check In'),
+        checkoutPhoto: evidenceCell(images, 'CHECKOUT', 'Buka foto Check Out'),
         before: evidenceCell(images, 'POSM_BEFORE', 'Foto POSM sebelum'),
         after: evidenceCell(images, 'POSM_AFTER', 'Foto POSM sesudah')
       };
@@ -583,13 +585,16 @@
       row.outlet_id, row.outlet.city, row.outlet.area, row.visit_type, ...picCells(row), row.contact_source];
     const evidenceColumns = [['Foto depan', 22], ['Foto dalam', 22], ['Foto POSM sebelum', 24], ['Foto POSM sesudah', 24]];
     const evidenceCells = (row) => [row.front, row.inside, row.before, row.after];
+    const staffEvidenceColumns = [['FM / petugas', 28], ['Foto Check In', 24], ['Foto Check Out', 24]];
+    const staffEvidenceCells = (row) => [row.fm_name || row.user_id, row.checkinPhoto, row.checkoutPhoto];
     reportSheet(workbook, {
       name: '04 Kunjungan dan Bukti', title: 'Kunjungan dan Bukti', subtitle: period + ' · Tautan foto mengikuti izin Drive',
       freeze: 3,
       columns: [...visitColumns, ['Status kunjungan', 20], ['Kualifikasi', 22], ['Tindakan POSM', 26],
-        ['Edukasi diberikan', 19], ...evidenceColumns, ['Google Maps Outlet', 24]],
+        ['Edukasi diberikan', 19], ...evidenceColumns, ['Google Maps Outlet', 24], ...staffEvidenceColumns],
       rows: visits.map((row) => [...visitCells(row), visitStatus(row), row.qualificationStatus, collect(row.posm, 'action'),
-        collect(row.education, 'education_done', yesNo), ...evidenceCells(row), outletMaps(row.outlet)])
+        collect(row.education, 'education_done', yesNo), ...evidenceCells(row), outletMaps(row.outlet),
+        ...staffEvidenceCells(row)])
     });
 
     reportSheet(workbook, {
@@ -597,10 +602,10 @@
       freeze: 2,
       columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 22], ...picColumns, ['Kualifikasi', 22], ['Minat beli', 16, integer],
         ['Stok TRW', 19], ['SKU pilihan', 36], ['Tindak lanjut yang disarankan', 50], ['Penanggung jawab', 23],
-        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23], ['Google Maps Outlet', 24]],
+        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23], ['Google Maps Outlet', 24], ...staffEvidenceColumns],
       rows: priorities.map(({ id, latest, qualifiedVisit, latestSurvey, stock, score, action }) => [
         id, latest.outlet.outlet_name, latest.outlet.city, ...picCells(latest.outlet), qualifiedVisit.qualificationStatus, score, stock,
-        latestSurvey.survey.preferred_sku, action, null, null, null, outletMaps(latest.outlet)
+        latestSurvey.survey.preferred_sku, action, null, null, null, outletMaps(latest.outlet), ...staffEvidenceCells(latestSurvey)
       ]),
       empty: 'Belum ada outlet yang memenuhi kriteria prioritas pada periode ini.'
     });
@@ -622,7 +627,8 @@
         ['Minat beli 1–5', 18, integer], ['Hambatan berpindah', 36], ['Alasan hambatan', 40],
         ['Frekuensi restock', 23], ['SKU pilihan', 33], ['Awareness TRW', 22], ['Persepsi kualitas', 24], ['Persepsi harga', 24],
         ['Kebutuhan belum terpenuhi', 52], ['Insight & rekomendasi', 54]]],
-      ['Bukti', evidenceColumns], ['Lokasi', [['Google Maps Outlet', 24]]]
+      ['Bukti', evidenceColumns], ['Lokasi', [['Google Maps Outlet', 24]]],
+      ['Petugas & Bukti Tambahan', [...staffEvidenceColumns]]
     ];
     const surveyedVisitIds = new Set(surveys.map((row) => String(row.visit_id)));
     const detailRows = [...surveys, ...visits.filter((row) => !surveyedVisitIds.has(String(row.visit_id)))]
@@ -647,7 +653,7 @@
           numeric(s.competitor_price), s.competitor_net_program, s.competitor_categories, s.trw_campaign_program,
           s.trw_purchase_source, intentScore(s.purchase_intent), s.barrier_switching, s.barrier_reason,
           s.restock_frequency, s.preferred_sku, s.brand_awareness, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
-          ...evidenceCells(row), outletMaps(row.outlet)];
+          ...evidenceCells(row), outletMaps(row.outlet), ...staffEvidenceCells(row)];
       }),
       empty: 'Tidak ada kunjungan FM pada periode ini.'
     });

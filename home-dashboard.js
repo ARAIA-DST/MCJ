@@ -44,7 +44,7 @@
       </section>
       <section class="bento-card col-4">
         <div class="section-head"><div><div class="eyebrow">FUNNEL &amp; UNMET DEMAND</div><h2>Konversi &amp; SKU</h2></div></div>
-        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.24" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1" loading="lazy"></iframe><div id="trwh-funnel-fallback"></div></div>
+        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.25" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1" loading="lazy"></iframe><div id="trwh-funnel-fallback"></div></div>
         <div id="trwh-sku-demand"></div>
       </section>
       <section class="bento-card col-4">
