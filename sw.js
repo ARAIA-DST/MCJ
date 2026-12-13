@@ -1,28 +1,28 @@
-const CACHE_NAME = 'trw-field-shell-v1.6.25';
+const CACHE_NAME = 'trw-field-shell-v1.6.27';
 // Match the versioned URLs in index.html so the first completed install works offline.
 const SHELL = [
   './',
   './index.html',
   './404.html',
-  './styles.css?v=1.6.25',
-  './app.js?v=1.6.25',
-  './home-dashboard.js?v=1.6.25',
-  './home-dashboard.css?v=1.6.25',
-  './home-chart.html?v=1.6.25',
-  './client-report.js?v=1.6.25',
-  './config.js?v=1.6.25',
-  './manifest.webmanifest?v=1.6.25',
-  './vendor/leaflet.css?v=1.6.25',
-  './vendor/leaflet.js?v=1.6.25',
+  './styles.css?v=1.6.27',
+  './app.js?v=1.6.27',
+  './home-dashboard.js?v=1.6.27',
+  './home-dashboard.css?v=1.6.27',
+  './home-chart.html?v=1.6.27',
+  './client-report.js?v=1.6.27',
+  './config.js?v=1.6.27',
+  './manifest.webmanifest?v=1.6.27',
+  './vendor/leaflet.css?v=1.6.27',
+  './vendor/leaflet.js?v=1.6.27',
   './vendor/leaflet.markercluster-1.5.3.js',
   './fonts/plus-jakarta-sans-latin.woff2',
   './fonts/plus-jakarta-sans-latin-ext.woff2',
-  './icons/icon-192.png?v=1.6.25',
+  './icons/icon-192.png?v=1.6.27',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-96.png',
   './icons/trw-logo.png',
-  './icons/trw-icon.svg?v=1.6.25'
+  './icons/trw-icon.svg?v=1.6.27'
 ];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));

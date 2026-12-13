@@ -11,6 +11,8 @@
   const dateFormat = 'dd mmm yyyy';
   const gpsFormat = '0.000000';
   const reviewDistance = 200;
+  const historicalEvidenceFrom = '2026-11-30';
+  const historicalEvidenceTo = '2026-12-04';
   const gpsReview = {
     near: 'Dalam ambang', far: 'Tinjau jarak', noCheckin: 'Check In belum terhubung',
     noCheckout: 'Check Out belum tercatat', noGps: 'Koordinat GPS belum lengkap',
@@ -584,7 +586,18 @@
     const visitCells = (row) => [excelDate(row.visit_date), row.outlet.outlet_name, row.visit_id,
       row.outlet_id, row.outlet.city, row.outlet.area, row.visit_type, ...picCells(row), row.contact_source];
     const evidenceColumns = [['Foto depan', 22], ['Foto dalam', 22], ['Foto POSM sebelum', 24], ['Foto POSM sesudah', 24]];
-    const evidenceCells = (row) => [row.front, row.inside, row.before, row.after];
+    const evidenceCells = (row) => {
+      const historicalClosedVisit = row.status === 'STORE_CLOSED' &&
+        row.visit_date >= historicalEvidenceFrom && row.visit_date <= historicalEvidenceTo;
+      const alternate = (photo, label) => historicalClosedVisit && photo?.hyperlink
+        ? { text: 'Bukti alternatif · ' + label, hyperlink: photo.hyperlink }
+        : null;
+      return [
+        row.front || alternate(row.checkinPhoto, 'Check In'),
+        row.inside || alternate(row.checkoutPhoto, 'Check Out'),
+        row.before, row.after
+      ];
+    };
     const staffEvidenceColumns = [['FM / petugas', 28], ['Foto Check In', 24], ['Foto Check Out', 24]];
     const staffEvidenceCells = (row) => [row.fm_name || row.user_id, row.checkinPhoto, row.checkoutPhoto];
     reportSheet(workbook, {
