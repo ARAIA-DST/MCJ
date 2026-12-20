@@ -104,8 +104,13 @@
   }
 
   function reportedTurnover(outlet, survey) {
-    const answer = survey?.field_details?.turnover;
-    if (String(answer ?? '').trim()) return { value: answer, source: 'Jawaban FM per kunjungan' };
+    const detail = survey?.field_details;
+    if (detail?.questionnaire_revision === 5) return {};
+    const answer = detail?.turnover;
+    if (String(answer ?? '').trim() && String(answer).trim() !== String(detail?.spending_monthly ?? '')) {
+      return { value: answer, source: 'Jawaban FM per kunjungan' };
+    }
+    if (detail?.spending_monthly != null || detail?.unknown_numbers?.includes('spending_monthly')) return {};
     return { value: outlet.b2b_sales, source: outlet.b2b_sales_source };
   }
 
@@ -137,13 +142,14 @@
     }
 
     const checks = [
-      ['B2B Sales', turnover.value],
       ['Spending bulanan', detail?.unknown_numbers?.includes('spending_monthly') ? true : detail?.spending_monthly],
       ['Kesan terhadap TRW', detail?.trw_brand_impression], ['Varian TRW', detail?.trw_variants],
       ['Aftersales TRW', detail?.trw_aftersales], ...evidenceChecks, ['Status kompetitor', competitorPresence],
       ['Urgent Follow-Up', detail?.urgent === undefined ? null : true],
       ['Alamat terkonfirmasi', detail?.verified_address], ['Skor potensi', detail?.score]
     ];
+    if (detail?.questionnaire_revision !== 5 && detail?.spending_monthly == null &&
+        !detail?.unknown_numbers?.includes('spending_monthly')) checks.push(['B2B historis', turnover.value]);
     if (competitorPresence === 'Ada') {
       checks.push(['Rating kompetitor per merek', detail?.competitors?.length ? true : null]);
     }
@@ -807,26 +813,30 @@
         const coverage = surveyCoverage(row, turnover);
         const urgent = d?.urgent;
         const posmChecklist = d?.posm_install_checklist;
+        const ownerApproval = d?.posm_owner_response || collect(row.posm, 'owner_approval', yesNo);
+        const installPermission = collect(row.posm, 'posm_allowed', yesNo);
+        const synthesizedCondition = posmChecklist?.status === 'Perlu follow-up' ? 'Perlu follow-up' : 'Baik dan terlihat';
+        const conditionAfter = collect(row.posm, 'condition_after');
         const ratings = d?.competitors?.map((r) => r.category + ' · ' + r.brand + ' | ' +
           [r.quality || '—',r.variants || '—',r.aftersales || '—'].join(' / ')).join('\n');
         return [...visitCells(row), s.survey_id, visitStatus(row), row.segment, q.outlet_type || row.outlet.type,
           row.qualificationStatus, q.reason, yesNo(q.evidence_ok), numeric(q.active_bays), yesNo(q.brake_steering_stock_confirmed),
           numeric(q.brand_count), numeric(q.sku_count), q.purchase_history_signal, yesNo(q.owner_engagement),
-          q.sku_range, q.purchase_frequency, yesNo(q.trw_shelf_presence), q.brake_brands_stocked, q.brand_monthly_volume,
-          q.fastest_moving_brand, q.fastest_moving_pct, q.brake_categories, yesNo(q.trw_in_stock),
+          q.sku_range === s.preferred_sku ? null : q.sku_range, q.purchase_frequency === s.restock_frequency ? null : q.purchase_frequency, yesNo(q.trw_shelf_presence), q.brake_brands_stocked, q.brand_monthly_volume,
+          q.fastest_moving_brand, q.fastest_moving_pct, q.brake_categories, yesNo(q.trw_in_stock) === yesNo(s.trw_stock) ? null : yesNo(q.trw_in_stock),
           collect(row.posm, 'posm_type'), collect(row.posm, 'posm_location_type'), collect(row.posm, 'condition_before'),
-          collect(row.posm, 'action'), collect(row.posm, 'condition_after'), collect(row.posm, 'owner_approval', yesNo),
-          collect(row.posm, 'posm_allowed', yesNo),
+          collect(row.posm, 'action'), posmChecklist?.status && conditionAfter === synthesizedCondition ? null : conditionAfter,
+          ownerApproval, installPermission === ownerApproval ? null : installPermission,
           posmChecklist?.material, posmChecklist?.quantity, posmChecklist?.position, posmChecklist?.secure, posmChecklist?.visible, posmChecklist?.status,
           collect(row.education, 'education_done', yesNo),
           collect(row.education, 'education_type'), collect(row.education, 'product_knowledge'),
           collect(row.education, 'promotion_explained', yesNo), collect(row.education, 'verified', yesNo),
           s.current_brand, s.current_volume, yesNo(s.trw_stock), numeric(s.trw_price), s.competitor_brand,
           numeric(s.competitor_price), s.competitor_net_program, s.competitor_categories, s.trw_campaign_program,
-          s.trw_purchase_source, intentScore(s.purchase_intent), s.barrier_switching, s.barrier_reason,
-          s.restock_frequency, s.preferred_sku, s.brand_awareness, d?.trw_brand_impression, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
+          s.trw_purchase_source, intentScore(s.purchase_intent), s.barrier_switching, s.barrier_reason === s.barrier_switching ? null : s.barrier_reason,
+          s.restock_frequency, s.preferred_sku, s.brand_awareness, d?.trw_brand_impression, s.quality_perception, s.price_perception, s.unmet_demand, s.insight === s.unmet_demand ? null : s.insight,
           ...evidenceCells(row), outletMaps(row.outlet), ...staffEvidenceCells(row),
-          row.surroundings,row.businessCard,row.business_card_available,row.notes,d?.qualification_notes,collect(row.posm,'notes'),d?.posm_owner_response,
+          row.surroundings,row.businessCard,row.business_card_available,row.notes,d?.qualification_notes,collect(row.posm,'notes'),d?.posm_owner_response === ownerApproval ? null : d?.posm_owner_response,
           collect(row.education,'owner_name'),collect(row.education,'notes'),
           turnover.value,d?.spending_monthly,d?.spending_segment,d?.verified_address,
           ...['spending','competitor','intent','location'].map((key) => d?.criteria ? (d.criteria[key] ? 'Ya' : 'Tidak') : null),

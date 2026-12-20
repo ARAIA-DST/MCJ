@@ -898,12 +898,10 @@
 
       const checkedPosm = Array.from(f.querySelectorAll('input[name="posm_type"]:checked')).map((c) => c.value);
       const isNoPosm = checkedPosm.length === 0 || checkedPosm.includes('Tidak ada');
-      const posmAllowWrap = document.getElementById('wrap-posm-allowed');
       const posmLoc = document.getElementById('wrap-posm-location');
       const posmBef = document.getElementById('wrap-posm-before');
-      if (posmAllowWrap) posmAllowWrap.style.display = isNoPosm ? 'block' : 'none';
       const installsPosm = fieldVal(f, 'posm_action') === 'Pasang baru';
-      if (posmLoc) posmLoc.style.display = (installsPosm || !isNoPosm || f.elements['posm_allowed']?.value === 'Ya') ? 'block' : 'none';
+      if (posmLoc) posmLoc.style.display = (installsPosm || !isNoPosm || fieldVal(f, 'owner_approval') === 'Ya') ? 'block' : 'none';
       if (posmBef) posmBef.style.display = !isNoPosm ? 'block' : 'none';
 
       const eduDone = f.elements['education_done'];
@@ -914,7 +912,7 @@
       const barrierWrap = document.getElementById('wrap-barrier-switching');
       if (intent && barrierWrap) barrierWrap.style.display = (intent.value === '1' || intent.value === '2') ? 'block' : 'none';
       updateSurveyBranches(f, storeStatus === 'OPEN');
-      for (const id of ['wrap-brake-cat','wrap-posm-allowed','wrap-posm-location','wrap-posm-before','wrap-edu-details','wrap-barrier-switching']) {
+      for (const id of ['wrap-brake-cat','wrap-posm-location','wrap-posm-before','wrap-edu-details','wrap-barrier-switching']) {
         const block = document.getElementById(id);
         if (block) $$('input, select, textarea', block).forEach((input) => { input.disabled = block.style.display === 'none'; });
       }
@@ -956,6 +954,9 @@
         }
       }
       bind();
+    });
+    f.addEventListener('input', (event) => {
+      if (event.target?.name === 'current_brand') bind();
     });
 
     bind();
@@ -1678,11 +1679,9 @@
     const selected = new Set($$('input[name="comp_brand"]:checked', form).map((item) => item.value));
     const choices = COMPETITOR_OPTIONS.filter((option) => selected.has(option.key));
     const represented = new Set(choices.map((option) => option.brand.toLowerCase()));
-    for (const [name, key] of [['current_brand', 'other'], ['competitor_brand', 'main']]) {
-      const brand = fieldVal(form, name);
-      if (!namedCompetitor(brand) || represented.has(brand.toLowerCase())) continue;
-      represented.add(brand.toLowerCase());
-      choices.push({ key, brand, category: 'Lainnya' });
+    const brand = form.elements.namedItem('comp_other')?.checked ? form.elements.namedItem('current_brand')?.value.trim().slice(0, 120) : '';
+    if (namedCompetitor(brand) && !represented.has(brand.toLowerCase())) {
+      choices.push({ key: 'other', brand, category: 'Lainnya' });
     }
     return choices;
   }
@@ -1691,7 +1690,18 @@
     const type = fieldVal(form, 'outlet_type');
     const workshop = openStore && /bengkel|workshop/i.test(type);
     const competitors = openStore && fieldVal(form, 'competitor_presence') === 'Ada';
+    const brands = competitors ? surveyCompetitors(form) : [];
+    const distinctBrands = [...new Set(brands.map((option) => option.brand))];
+    const comparator = form.elements.namedItem('competitor_brand');
+    if (comparator) {
+      const previous = comparator.value;
+      comparator.innerHTML = '<option value="">Pilih merek pembanding</option>' +
+        distinctBrands.map((brand) => '<option value="' + esc(brand) + '">' + esc(brand) + '</option>').join('');
+      comparator.value = distinctBrands.includes(previous) ? previous : '';
+    }
     const visibility = {
+      multipleCompetitorBrands: distinctBrands.length > 1,
+      posmConditionAfter: openStore && ['Replace (Ganti)','Repair (Perbaiki)'].includes(fieldVal(form, 'posm_action')),
       posmInstalled: openStore && fieldVal(form, 'posm_action') === 'Pasang baru',
       workshop,
       noStock: workshop && fieldVal(form, 'outlet_stock') === 'Tidak',
@@ -1707,7 +1717,7 @@
     const container = $('[data-competitor-rating-list]', form);
     if (!container) return;
     const current = new Map($$('[data-competitor-rating]', container).map((row) => [row.dataset.competitorRating, row]));
-    const selected = competitors ? surveyCompetitors(form) : [];
+    const selected = brands;
     for (const [key, row] of current) {
       row.hidden = !selected.some((option) => option.key === key);
       $$('select', row).forEach((input) => { input.disabled = row.hidden; });
@@ -1790,7 +1800,6 @@
       '<fieldset class="visit-branch field-full" data-visit-branch="open" hidden disabled><div class="field-grid">' +
       visitField('visit_contact','1.5 Nama Pemilik / PIC Toko','text',{required:true,placeholder:'Nama pemilik atau kepala toko'}) +
       visitField('visit_phone','1.6 Nomor Telepon PIC','tel',{required:true,placeholder:'Nomor telepon / WhatsApp PIC'}) +
-      visitField('b2b_sales','1.7 Estimasi Turnover / B2B Sales','text',{placeholder:'Nominal omzet atau Belum diinformasikan'}) +
       '</div></fieldset>' +
       '<fieldset class="visit-branch field-full" data-visit-branch="status-selected" hidden disabled>' +
       visitField('visit_notes','1.8 Catatan Kunjungan','textarea',{required:true,full:true,placeholder:'Catat kondisi toko dan tindak lanjut kunjungan…'}) +
@@ -1855,8 +1864,9 @@
       visitField('fastest_moving_pct','2.8 Berapa % Cakupan Brand Fast Moving?','text',{placeholder:'Contoh: 60% atau Belum diketahui'}) +
       visitField('purchase_history_signal','2.9 Riwayat Pembelian Brake / Steering 6 Bulan Terakhir?','select',{required:true,blank:'Pilih status riwayat pembelian',options:[{value:'Ya',label:'Ya, ada riwayat'},{value:'Tidak',label:'Tidak ada'},{value:'Belum diketahui',label:'Belum diketahui'}]}) +
       '<div id="wrap-brake-cat" class="conditional-block field-full">' + visitField('brake_categories','2.10 Kategori Produk yang Dibeli? (Jika ada riwayat)','select',{options:['Semua (Hydraulic, Friction, Shock Absorber)','Hydraulic & Friction','Hydraulic saja','Friction saja','Shock Absorber & Linkage','Belum diketahui']}) + '</div>' +
-      visitField('trw_shelf_presence','2.11 Sudah Mengenal TRW?','select',{required:true,blank:'Pilih status pengenalan TRW',options:['Pernah menggunakan','Pernah tau','Belum pernah']}) +
-      visitField('trw_in_stock','2.12 TRW Tersedia di Rak / Stok Toko?','select',{required:true,blank:'Pilih ketersediaan',options:['Ya','Tidak']}) +
+      visitField('trw_shelf_presence','2.11 Pernah menggunakan produk TRW?','select',
+        {options:['Pernah menggunakan','Belum pernah','Belum diketahui']}) +
+      visitField('trw_in_stock','2.12 TRW Tersedia di Rak / Stok Toko?','select',{required:true,blank:'Pilih ketersediaan',options:['Ya','Tidak','Belum diketahui']}) +
       visitField('owner_engagement','2.13 Owner / Kepala Mekanik Bersedia Ikut Edukasi?','select',{required:true,blank:'Pilih kesediaan',options:['Ya','Tidak','Perlu follow-up']}) +
       skuRangeDropdown +
       visitField('purchase_frequency','2.15 Frekuensi Restock Toko','select',{required:true,blank:'Pilih frekuensi',options:['Mingguan','2 Mingguan','Bulanan','Tidak rutin','Belum diketahui']}) +
@@ -1865,7 +1875,7 @@
 
     // Section 3: Audit & POSM (3.1 s/d 3.9)
     const posmOptions = ['Tidak ada', 'Spanduk', 'Poster', 'Banner', 'Sticker', 'Lainnya'];
-    const posmTypeDropdown = multiSelectDropdownHtml('ms-posm-type', 'posm_type', '3.1 Jenis POSM Terpasang', posmOptions, {
+    const posmTypeDropdown = multiSelectDropdownHtml('ms-posm-type', 'posm_type', '3.1 Jenis POSM sebelum tindakan', posmOptions, {
       required: true,
       full: true,
       placeholder: 'Pilih jenis POSM terpasang...',
@@ -1873,11 +1883,12 @@
     });
 
     const posmSection = posmTypeDropdown +
-      '<div id="wrap-posm-allowed" class="conditional-block field-full">' + visitField('posm_allowed','3.2 Diperbolehkan Pasang POSM Baru? (Jika tidak ada POSM)','select',{options:['Ya','Tidak']}) + '</div>' +
       '<div id="wrap-posm-location" class="conditional-block field-full">' + visitField('posm_location_type','3.3 Titik / Lokasi POSM','select',{options:['Jalan Utama','Jalan Alternative','Lainnya / Dalam Toko']}) + '</div>' +
       '<div id="wrap-posm-before" class="conditional-block field-full">' + visitField('condition_before','3.4 Kondisi POSM Sebelum','select',{options:['Baik','Rusak','Kotor','Tidak terlihat','Tidak sesuai standar','Lainnya']}) + '</div>' +
       visitField('posm_action','3.5 Tindakan POSM','select',{required:true,options:['Tidak ada perubahan','Pasang baru','Replace (Ganti)','Repair (Perbaiki)']}) +
-      visitField('condition_after','3.6 Kondisi POSM Setelah Tindakan','select',{options:['Baik dan terlihat','Terpasang baru','Perlu follow-up','Tidak ada perubahan']}) +
+      surveyBranch('posmConditionAfter','Hasil penggantian atau perbaikan',
+        visitField('condition_after','3.6 Kondisi POSM Setelah Tindakan','select',
+          {options:['Baik dan terlihat','Perlu follow-up','Tidak ada perubahan']})) +
       photoField('posm_before','3.7a Foto POSM Before','Wajib bila tindakan Pasang Baru, Replace, atau Repair.') +
       photoField('posm_after','3.7b Foto POSM After','Wajib bila tindakan Pasang Baru, Replace, atau Repair.') +
       visitField('owner_approval','3.8 Persetujuan Owner untuk POSM','select',{options:['Ya','Tidak','Tidak diperlukan']}) +
@@ -1916,12 +1927,12 @@
       categorizedCompetitorHtml +
       field('comp_other','Ada merek di luar daftar','checkbox') + additionalBrand) +
       visitField('current_volume','5.2 Volume Stok / Penjualan Saat Ini','text',{placeholder:'Estimasi unit / set per bulan atau Belum diketahui'}) +
-      visitField('trw_stock','5.3 Stok TRW Tersedia di Toko?','select',{required:true,blank:'Pilih status ketersediaan',options:['Ya','Tidak','Belum diketahui']}) +
       visitNumber('trw_price','5.4 Harga Jual TRW (Rp)',{min:0,placeholder:'Contoh: 250000'}) +
       visitField('trw_campaign_program','5.5 Campaign / Program TRW','textarea',{full:true,placeholder:'Isi program TRW, Tidak ada, atau Belum diketahui'}) +
       visitField('trw_purchase_source','5.6 Pembelian Produk TRW Melalui','select',{options:['Sales TRW','Grossir','Distributor Resmi','Lainnya','Belum pernah membeli','Belum diketahui']}) +
       surveyBranch('competitor','Pembanding kompetitor',
-      visitField('competitor_brand','5.7 Brand Pembanding Utama','text',{placeholder:'Isi nama merek utama atau Belum diketahui'}) +
+      surveyBranch('multipleCompetitorBrands','Pilih merek acuan harga dan program',
+        visitField('competitor_brand','5.7 Brand Pembanding Utama','select',{options:[]})) +
       visitNumber('competitor_price','5.8 Harga Kompetitor Tersebut (Rp)',{placeholder:'Contoh: 230000'}) +
       visitField('competitor_net_program','5.9 Harga Netto & Program Kompetitor','textarea',{full:true,placeholder:'Isi harga/program, Tidak ada, atau Belum diketahui'}) +
       '<div class="field-full" hidden><strong>5.9a Penilaian Kompetitor</strong>' +
@@ -2300,7 +2311,7 @@
     const locationNote = role === 'FM'
       ? '<p class="notice">Posisi petugas FM diperbarui berkala selama Anda masuk dan memberi izin lokasi.</p>'
       : '';
-    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.35</p>';
+    return pageHead('Pengaturan & alat', role === 'CLIENT' ? 'Profil akun dan akses laporan program.' : 'Akun, sinkronisasi, serta pengelolaan sistem.') + '<div class="card bento-card"><div class="user-panel"><div class="avatar">' + esc((state.user.full_name || state.user.username).slice(0,1).toUpperCase()) + '</div><div class="user-copy"><strong>' + esc(state.user.full_name || state.user.username) + '</strong><small>' + esc(state.user.username) + ' · ' + esc(roleName(role)) + '</small><small>User ID: ' + esc(state.user.user_id) + '</small></div></div><div class="divider"></div><div class="grid">' + cards.join('') + '</div></div>' + note + locationNote + '<p class="version-note">TRW Field · Versi 1.6.36</p>';
   }
 
   function usersPage() {
@@ -2501,7 +2512,7 @@
     const cardAvailable = fieldVal(form, 'business_card_available');
     if (!['Ya','Tidak'].includes(cardAvailable)) throw new Error('Jawab ketersediaan kartu nama outlet.');
     if (cardAvailable === 'Ya' && !businessCard) throw new Error('1.3b Foto kartu nama wajib diambil jika tersedia.');
-    visit.visit_form_revision = 4;
+    visit.visit_form_revision = 5;
     visit.business_card_available = cardAvailable;
     visit.outlet_surroundings_photo = { dataUrl: surroundings.dataUrl, mimeType: 'image/jpeg' };
     if (cardAvailable === 'Ya') visit.outlet_business_card_photo = { dataUrl: businessCard.dataUrl, mimeType: 'image/jpeg' };
@@ -2546,7 +2557,7 @@
 
     if (!fieldVal(form, 'segment_final')) throw new Error('2.5 Klasifikasi final SOW wajib dipilih.');
     if (!fieldVal(form, 'purchase_history_signal')) throw new Error('2.9 Riwayat pembelian brake/steering wajib dipilih.');
-    if (!fieldVal(form, 'trw_shelf_presence')) throw new Error('2.11 Pengenalan TRW wajib dipilih.');
+    if (!fieldVal(form, 'trw_shelf_presence')) throw new Error('2.11 Pengalaman menggunakan produk TRW wajib dipilih.');
     if (!fieldVal(form, 'trw_in_stock')) throw new Error('2.12 Ketersediaan TRW di rak wajib dipilih.');
     if (!fieldVal(form, 'owner_engagement')) throw new Error('2.13 Kesediaan edukasi wajib dipilih.');
     if (!skuRangeVal) throw new Error('2.14 Range SKU relevan wajib dipilih minimal 1.');
@@ -2570,16 +2581,17 @@
     }
 
     // Survey validations
-    if (!fieldVal(form, 'trw_stock')) throw new Error('5.3 Ketersediaan stok TRW wajib dipilih.');
     const intent = fieldVal(form, 'purchase_intent');
     if (!intent) throw new Error('5.10 Minat beli TRW (skala 1-5) wajib dipilih.');
     const competitorOptions = fieldVal(form, 'competitor_presence') === 'Ada' ? surveyCompetitors(form) : [];
     if (fieldVal(form, 'competitor_presence') === 'Ada' && !competitorOptions.length) {
       throw new Error('Pilih merek kompetitor pada daftar atau isi merek lain.');
     }
-    const allCompBrands = [...new Set(competitorOptions.map((option) => option.brand))].join(', ');
-    const preferredCompetitor = fieldVal(form, 'competitor_brand');
-    const mainCompetitor = namedCompetitor(preferredCompetitor) ? preferredCompetitor : (competitorOptions[0]?.brand || '');
+    const competitorBrands = [...new Set(competitorOptions.map((option) => option.brand))];
+    const mainCompetitor = competitorBrands.length > 1 ? fieldVal(form, 'competitor_brand') : (competitorBrands[0] || '');
+    if (competitorBrands.length && !competitorBrands.includes(mainCompetitor)) {
+      throw new Error('Pilih merek pembanding dari merek kompetitor yang sudah ditandai.');
+    }
 
     const ids = visitFlowIds();
 
@@ -2611,13 +2623,11 @@
         reason: fieldVal(form, 'qualification_reason'),
         contact_name: fieldVal(form, 'visit_contact'),
         contact_phone: fieldVal(form, 'visit_phone'),
-        b2b_sales: fieldVal(form, 'b2b_sales'),
         segment_indicative: outlet.segment_indicative || ''
       },
       posm: {
         posm_id: ids.posmId,
         posm_type: posmTypeVal,
-        posm_allowed: fieldVal(form, 'posm_allowed'),
         posm_location_type: fieldVal(form, 'posm_location_type'),
         condition_before: fieldVal(form, 'condition_before'),
         action: posmAction,
@@ -2643,26 +2653,24 @@
         survey_id: ids.surveyId,
         survey_done: true,
         purchase_intent: intent,
-        current_brand: allCompBrands,
+        current_brand: competitorBrands.join(', '),
         field_details: surveyDetailsForForm(form, competitorOptions),
         current_volume: fieldVal(form, 'current_volume'),
-        trw_stock: fieldVal(form, 'trw_stock'),
+        trw_stock: fieldVal(form, 'trw_in_stock'),
         trw_price: fieldVal(form, 'trw_price'),
         trw_campaign_program: fieldVal(form, 'trw_campaign_program'),
         trw_purchase_source: fieldVal(form, 'trw_purchase_source'),
         competitor_brand: mainCompetitor,
         competitor_price: fieldVal(form, 'competitor_price'),
         competitor_net_program: fieldVal(form, 'competitor_net_program'),
-        competitor_categories: allCompBrands,
+        competitor_categories: [...new Set(competitorOptions.map((option) => option.category))].join(', '),
         barrier_switching: ['1','2'].includes(intent) ? fieldVal(form, 'barrier_switching') : '',
-        barrier_reason: ['1','2'].includes(intent) ? fieldVal(form, 'barrier_switching') : '',
         restock_frequency: fieldVal(form, 'purchase_frequency'),
         preferred_sku: skuRangeVal,
         brand_awareness: fieldVal(form, 'brand_awareness'),
         quality_perception: fieldVal(form, 'quality_perception'),
         price_perception: fieldVal(form, 'price_perception'),
-        unmet_demand: fieldVal(form, 'unmet_demand'),
-        insight: fieldVal(form, 'unmet_demand')
+        unmet_demand: fieldVal(form, 'unmet_demand')
       },
       competitor: {
         competitor_id: ids.competitorId,
@@ -2698,7 +2706,7 @@
   async function saveVisitQuestionnaire(payload) {
     if (payload.visit_form_revision && !surveyBackendVerified) {
       const health = await apiGet('health');
-      if (health.fmPosmChecklistRevision !== payload.visit_form_revision) throw new Error('Backend kuesioner perlu diperbarui sebelum jawaban baru dapat disimpan. Hubungi Admin.');
+      if (health.fmUnifiedSurveyRevision !== payload.visit_form_revision) throw new Error('Backend kuesioner perlu diperbarui sebelum jawaban baru dapat disimpan. Hubungi Admin.');
       surveyBackendVerified = true;
     }
     const ids = visitFlowIds();
