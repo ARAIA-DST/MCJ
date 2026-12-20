@@ -13,6 +13,11 @@
   const reviewDistance = 200;
   const historicalEvidenceFrom = '2026-11-30';
   const historicalEvidenceTo = '2026-12-04';
+  const knownCompetitorBrands = new Set([
+    'AISIN', 'SEIKEN', 'AKEBONO', 'ADVICS', 'MIYACO', 'MANDO', 'TBK', 'FIC/JKC', 'BENDIX',
+    'BOSCH', 'NISSHINBO', 'FBL', 'ATE', 'TEXTAR', 'PAGID', 'JFBK', 'NOZUMI', 'KYB',
+    'MONROE', 'TOKICO', 'MASUMA', 'KJ SHOCK', '555 SANKEI', 'RBI', 'LKS'
+  ]);
   const gpsReview = {
     near: 'Dalam ambang', far: 'Tinjau jarak', noCheckin: 'Check In belum terhubung',
     noCheckout: 'Check Out belum tercatat', noGps: 'Koordinat GPS belum lengkap',
@@ -96,6 +101,64 @@
 
   function mostRecent(rows, time) {
     return rows.reduce((best, row) => !best || time(row) >= time(best) ? row : best, null);
+  }
+
+  function reportedTurnover(outlet, survey) {
+    const answer = survey?.field_details?.turnover;
+    if (String(answer ?? '').trim()) return { value: answer, source: 'Jawaban FM per kunjungan' };
+    return { value: outlet.b2b_sales, source: outlet.b2b_sales_source };
+  }
+
+  function surveyCoverage(row, turnover) {
+    const survey = row.survey;
+    const detail = survey?.field_details;
+    const closed = row.status === 'STORE_CLOSED';
+    const evidenceChecks = [
+      ['Foto jalan/sekitar', row.surroundings],
+      ['Status kartu nama', row.business_card_available]
+    ];
+    if (row.business_card_available === 'Ya') evidenceChecks.push(['Foto kartu nama', row.businessCard]);
+    const missing = (fields) => fields.filter(([, value]) => value == null || value === '').map(([label]) => label);
+    if (closed || !survey) return {
+      gaps: missing(evidenceChecks).join(', '),
+      status: closed ? 'Survei tidak berlaku · toko tutup' : 'Survei belum tercatat'
+    };
+
+    let competitorPresence = detail?.competitor_presence;
+    let competitorSource = competitorPresence ? 'Jawaban FM' : null;
+    if (!competitorPresence) {
+      const brands = Array.from(new Set([survey.current_brand, survey.competitor_brand]
+        .flatMap((value) => String(value ?? '').split(/[,;\n]+/))
+        .map((value) => value.trim().toUpperCase()).filter((brand) => knownCompetitorBrands.has(brand)))).sort();
+      if (brands.length) {
+        competitorPresence = 'Ada';
+        competitorSource = 'Nama merek lama yang tercatat: ' + brands.join(', ');
+      }
+    }
+
+    const checks = [
+      ['B2B Sales', turnover.value],
+      ['Spending bulanan', detail?.unknown_numbers?.includes('spending_monthly') ? true : detail?.spending_monthly],
+      ['Kesan terhadap TRW', detail?.trw_brand_impression], ['Varian TRW', detail?.trw_variants],
+      ['Aftersales TRW', detail?.trw_aftersales], ...evidenceChecks, ['Status kompetitor', competitorPresence],
+      ['Urgent Follow-Up', detail?.urgent === undefined ? null : true],
+      ['Alamat terkonfirmasi', detail?.verified_address], ['Skor potensi', detail?.score]
+    ];
+    if (competitorPresence === 'Ada') {
+      checks.push(['Rating kompetitor per merek', detail?.competitors?.length ? true : null]);
+    }
+    if (/bengkel|workshop/i.test(row.qualification.outlet_type || row.outlet.type || '')) {
+      checks.push(['Status stok bengkel', detail?.outlet_stock]);
+      if (detail?.outlet_stock === 'Tidak') checks.push(['Sumber pembelian bengkel', detail.workshop_purchase_source]);
+    }
+    if (row.posm.some((record) => record.action === 'Pasang baru')) {
+      checks.push(['Checklist pemasangan POSM', detail?.posm_install_checklist?.status]);
+    }
+    const gaps = missing(checks);
+    return {
+      competitorPresence, competitorSource, gaps: gaps.join(', '),
+      status: gaps.length ? 'Sebagian field belum tercatat' : 'Field yang berlaku tercatat'
+    };
   }
 
   function evidenceCell(photos, kind, title) {
@@ -590,7 +653,7 @@
     const noteRow = summary.lastRow.number + 2;
     summary.mergeCells(noteRow, 1, noteRow, 4);
     const note = summary.getCell(noteRow, 1);
-    note.value = 'Kontak historis memakai Master Outlet atau data prospek bila kontak per kunjungan belum tersimpan. Tautan foto mengikuti izin Google Drive.';
+    note.value = 'Kontak historis dapat berasal dari data master. Nilai B2B dari Master Outlet atau Master Prospek mencerminkan data saat export. Tautan foto mengikuti izin Google Drive.';
     note.font = { italic: true, color: { argb: colors.muted } };
     note.alignment = { wrapText: true, vertical: 'middle' };
     summary.getRow(noteRow).height = 34;
@@ -602,6 +665,7 @@
     summary.getCell(noteRow + 1, 1).font = { size: 10, color: { argb: colors.muted } };
 
     const picColumns = [['Nama Pemilik / PIC Toko', 32], ['Nomor Telepon PIC', 23]];
+    const turnoverSourceColumn = ['Sumber estimasi turnover / B2B Sales', 33];
     const picCells = (row) => [row.contact_name || null, String(row.contact_phone ?? '') || null];
     reportSheet(workbook, {
       name: '02 Master Outlet', title: 'Master Outlet', subtitle: period + ' · Satu baris per outlet yang dikunjungi',
@@ -611,15 +675,20 @@
         ['Kualifikasi', 22], ['Alasan kualifikasi', 38], ['Stok TRW', 18], ['Minat beli', 14, integer],
         ['Tanggal survei terakhir', 24, dateFormat], ['Google Maps Outlet', 24],
         ['Spending bulanan (Rp)', 24, currency], ['Klasifikasi spending',26], ['Skor potensi',17,integer],
-        ['Level potensi',27], ['Urgent Follow-Up',22], ['Kesan terhadap TRW',24]],
-      rows: outlets.map(({ id, latest, qualifiedVisit, latestSurvey, count, stock, score }) => [
-        id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address, ...picCells(latest.outlet),
-        qualifiedVisit.segment, qualifiedVisit.qualification.outlet_type || latest.outlet.type, count, excelDate(latest.visit_date),
-        qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date), outletMaps(latest.outlet),
-        latestSurvey?.survey.field_details?.spending_monthly, latestSurvey?.survey.field_details?.spending_segment,
-        latestSurvey?.survey.field_details?.score, latestSurvey?.survey.field_details?.level,
-        latestSurvey?.survey.field_details?.urgent ? 'Ya' : null, latestSurvey?.survey.field_details?.trw_brand_impression
-      ])
+        ['Level potensi',27], ['Urgent Follow-Up',22], ['Kesan terhadap TRW',24],
+        ['Estimasi turnover / B2B Sales', 28], turnoverSourceColumn],
+      rows: outlets.map(({ id, latest, qualifiedVisit, latestSurvey, count, stock, score }) => {
+        const turnover = reportedTurnover(latest.outlet, latestSurvey?.survey);
+        return [
+          id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address, ...picCells(latest.outlet),
+          qualifiedVisit.segment, qualifiedVisit.qualification.outlet_type || latest.outlet.type, count, excelDate(latest.visit_date),
+          qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date), outletMaps(latest.outlet),
+          latestSurvey?.survey.field_details?.spending_monthly, latestSurvey?.survey.field_details?.spending_segment,
+          latestSurvey?.survey.field_details?.score, latestSurvey?.survey.field_details?.level,
+          latestSurvey?.survey.field_details?.urgent ? 'Ya' : null, latestSurvey?.survey.field_details?.trw_brand_impression,
+          turnover.value, turnover.source
+        ];
+      })
     });
 
     reportSheet(workbook, {
@@ -719,7 +788,10 @@
         ['Varian TRW',21], ['Aftersales TRW',23], ['Bengkel memiliki stok sendiri',26], ['Sumber pembelian bengkel tanpa stok',42]]],
       ['Urgent Follow-Up', [['Urgent Follow-Up',22], ['Kebutuhan TRW',36], ['Waktu pembelian',24],
         ['Cara menghubungi PIC',24], ['Estimasi jumlah',22], ['Catatan urgent',48]]],
-      ['Kelengkapan jawaban', [['Angka belum diketahui',52]]]
+      ['Kelengkapan jawaban', [['Angka belum diketahui',52]]],
+      ['Sumber data', [turnoverSourceColumn]],
+      ['Rekonsiliasi historis', [['Sumber status merek kompetitor', 48],
+        ['Field baru belum tercatat', 72], ['Status kelengkapan historis', 36]]]
     ];
     const surveyedVisitIds = new Set(surveys.map((row) => String(row.visit_id)));
     const detailRows = [...surveys, ...visits.filter((row) => !surveyedVisitIds.has(String(row.visit_id)))]
@@ -731,6 +803,8 @@
         const q = row.qualification;
         const s = row.survey || {};
         const d = s.field_details;
+        const turnover = row.survey && row.status !== 'STORE_CLOSED' ? reportedTurnover(row.outlet, row.survey) : {};
+        const coverage = surveyCoverage(row, turnover);
         const urgent = d?.urgent;
         const posmChecklist = d?.posm_install_checklist;
         const ratings = d?.competitors?.map((r) => r.category + ' · ' + r.brand + ' | ' +
@@ -754,12 +828,13 @@
           ...evidenceCells(row), outletMaps(row.outlet), ...staffEvidenceCells(row),
           row.surroundings,row.businessCard,row.business_card_available,row.notes,d?.qualification_notes,collect(row.posm,'notes'),d?.posm_owner_response,
           collect(row.education,'owner_name'),collect(row.education,'notes'),
-          d?.turnover,d?.spending_monthly,d?.spending_segment,d?.verified_address,
+          turnover.value,d?.spending_monthly,d?.spending_segment,d?.verified_address,
           ...['spending','competitor','intent','location'].map((key) => d?.criteria ? (d.criteria[key] ? 'Ya' : 'Tidak') : null),
-          d?.score,d?.level,d?.competitor_presence,ratings,d?.trw_variants,d?.trw_aftersales,d?.outlet_stock,d?.workshop_purchase_source,
+          d?.score,d?.level,coverage.competitorPresence,ratings,d?.trw_variants,d?.trw_aftersales,d?.outlet_stock,d?.workshop_purchase_source,
           d ? (urgent ? 'Ya' : 'Tidak') : null,urgent?.need,urgent?.timing,urgent?.channel,urgent?.quantity,urgent?.notes,
           d?.unknown_numbers?.map((key) => ({spending_monthly:'Spending bulanan',brand_count:'Jumlah merek',
-            active_bays:'Jumlah active bay',trw_price:'Harga TRW',competitor_price:'Harga kompetitor'})[key] || key).join(', ')];
+            active_bays:'Jumlah active bay',trw_price:'Harga TRW',competitor_price:'Harga kompetitor'})[key] || key).join(', '), turnover.source,
+          coverage.competitorSource, coverage.gaps || null, coverage.status];
       }),
       empty: 'Tidak ada kunjungan FM pada periode ini.'
     });
