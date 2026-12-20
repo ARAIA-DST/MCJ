@@ -31,7 +31,7 @@
       </section>
       <section class="bento-card bento-dark col-5" id="trwh-leads">
         <div class="section-head"><div><div class="eyebrow">PRIORITY SALES HANDOFF</div><h2>Hot Leads</h2></div></div>
-        <p class="subtle-copy">Outlet Qualified dengan minat 4–5 dan peluang stok atau restock.</p>
+        <p class="subtle-copy">Urgent Follow-Up dan peluang stok atau restock dari outlet Qualified.</p>
         <div id="trwh-lead-list" class="stack" aria-label="Daftar peluang"></div>
       </section>
       <section class="bento-card col-12" id="trwh-posm">
@@ -44,7 +44,7 @@
       </section>
       <section class="bento-card col-4">
         <div class="section-head"><div><div class="eyebrow">FUNNEL &amp; UNMET DEMAND</div><h2>Konversi &amp; SKU</h2></div></div>
-        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.27" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1" loading="lazy"></iframe><div id="trwh-funnel-fallback"></div></div>
+        <div class="chart-holder"><iframe id="trwh-funnel" class="funnel-frame" title="Grafik funnel konversi" src="./home-chart.html?v=1.6.33" referrerpolicy="no-referrer" sandbox="allow-scripts" tabindex="-1" loading="lazy"></iframe><div id="trwh-funnel-fallback"></div></div>
         <div id="trwh-sku-demand"></div>
       </section>
       <section class="bento-card col-4">
@@ -178,11 +178,10 @@
       const surveys=newest(visits.filter(v=>v.surveyed && !v.closed));
       const qualified=[...assessments.values()].filter(v=>v.qualified);
       const assignments=new Map((state.data.assignments||[]).map(a=>[a.outlet,a]));
-      const opportunities=qualified.flatMap(q=>{
-        const survey=surveys.get(q.outlet);
-        if(latest.get(q.outlet)?.closed || !survey || survey.intent<4 || !(survey.stock==='no'||survey.restock)) return [];
-        return [{ ...survey, assignment:assignments.get(q.outlet) }];
-      }).sort((a,b)=>b.intent-a.intent || b.day.localeCompare(a.day));
+      const opportunities=[...surveys.values()].filter(v => v.urgent ||
+        (!latest.get(v.outlet)?.closed && assessments.get(v.outlet)?.qualified && v.intent>=4 && (v.stock==='no'||v.restock)))
+        .map(v => ({...v, assignment:assignments.get(v.outlet)}))
+        .sort((a,b)=>Number(Boolean(b.urgent))-Number(Boolean(a.urgent)) || b.intent-a.intent || b.day.localeCompare(a.day));
       const hot=opportunities.filter(v=>v.assignment?.status!=='Closed');
       const pins=new Set([...latest.keys(),...plans.map(p=>p.outlet)]);
       const fmVisits=led(visits.filter(v=>v.day===day()).map(v=>v.fmKey));
@@ -210,7 +209,7 @@
         [new Set(f.plans.filter(p=>!p.checkedIn&&!f.latest.has(p.outlet)).map(p=>p.outlet)).size,'Planned / Open','planned'],
         [[...f.latest.values()].filter(v=>v.closed).length,'Store Closed','']];
       html('stages',stages.map(([count,label,tone])=>'<div class="stage '+tone+'"><span>'+e(label)+'</span><strong>'+fmt.format(count)+'</strong></div>').join(''));
-      const values=[[fmt.format(reached),'Outlets Reached'],[pct(f.qualified.length,f.assessments.size),'Qualification Rate'],[fmt.format(f.hot.length),'Hot Leads · Intent 4–5']];
+      const values=[[fmt.format(reached),'Outlets Reached'],[pct(f.qualified.length,f.assessments.size),'Qualification Rate'],[fmt.format(f.hot.length),'Hot Leads']];
       html('hero-kpis',values.map(([n,label])=>'<div class="kpi"><strong>'+e(n)+'</strong><span>'+e(label)+'</span></div>').join(''));
       $('hero-summary').textContent=f.visits.length ? fmt.format(f.visits.length)+' kunjungan tercatat dan '+fmt.format(f.surveys.size)+' outlet telah disurvei pada periode ini.' :
         'Cakupan outlet, bukti lapangan, dan peluang penjualan untuk periode yang dipilih.';
@@ -218,16 +217,20 @@
     function renderLeads(f) {
       const listing=state.role==='ADMIN'?f.opportunities:f.hot;
       html('lead-list',listing.length?'<div class="stack scroll-stack">'+listing.map(v=>{
-        const o=state.index.get(v.outlet);const contact=o.picName||o.picPhone;
+        const o=state.index.get(v.outlet);
+        const picName=v.contact?.name || o.picName;
+        const picPhone=v.contact?.phone || o.picPhone;
         const status=v.assignment?.status||'Pending';
         return '<article class="entry"><div class="entry-head"><div><strong>'+e(o.name)+'</strong><small class="meta">'+e([o.area||o.city,o.segment].filter(Boolean).join(' · '))+'</small></div><span class="intent">'+e(v.intent)+'/5</span></div>'+
-          '<p class="subtle-copy">'+e(v.stock==='no'?'Belum stok TRW':'Butuh restock')+' · '+e(v.sku||'SKU belum tercatat')+'</p>'+
-          (contact?'<p class="subtle-copy">'+e([o.picName,o.picPhone].filter(Boolean).join(' · '))+'</p>':'')+
+          (v.urgent ? pill('Urgent Follow-Up','bad') + '<p class="subtle-copy">'+
+            e([v.urgent.need,v.urgent.timing,v.urgent.channel,v.urgent.quantity,v.urgent.notes].filter(Boolean).join(' · '))+'</p>' :
+            '<p class="subtle-copy">'+e(v.stock==='no'?'Belum stok TRW':'Butuh restock')+' · '+e(v.sku||'SKU belum tercatat')+'</p>')+
+          (picName||picPhone?'<p class="subtle-copy">'+e([picName,picPhone].filter(Boolean).join(' · '))+'</p>':'')+
           (state.role==='ADMIN'&&v.assignment?.deadline&&v.assignment.deadline<day()&&status!=='Closed'?pill('Lewat deadline','bad'):'')+
           (state.role==='ADMIN'&&v.assignment?.owner?'<p class="subtle-copy">'+e(v.assignment.owner)+' · '+e(dateDisplay(v.assignment.deadline))+'</p>':'')+
-          '<div class="actions">'+pill(status,status==='Closed'?'good':'warn')+contactLinks(o.picPhone)+link(outletMapLink(o),'Maps')+
+          '<div class="actions">'+pill(status,status==='Closed'?'good':'warn')+contactLinks(picPhone)+link(outletMapLink(o),'Maps')+
           (state.role==='ADMIN'?'<button class="button subtle" type="button" data-action="assign" data-key="'+e(o.key)+'">Kelola</button>':'')+'</div></article>';
-      }).join('')+'</div>':empty('Belum ada outlet Qualified dengan minat tinggi dan peluang stok.'));
+      }).join('')+'</div>':empty('Belum ada outlet prioritas untuk filter ini.'));
     }
     function safeImage(src) {
       return /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(String(src||'')) ? src : '';

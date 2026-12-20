@@ -107,11 +107,11 @@
   function tint(argb) { return { type: 'pattern', pattern: 'solid', fgColor: { argb } }; }
 
   function reportSheet(workbook, spec) {
-    const { name, title, subtitle, columns } = spec;
-    const sheet = workbook.addWorksheet(name, {
-      views: [{ state: 'frozen', ySplit: 5, xSplit: spec.freeze || 0, showGridLines: false }],
-      properties: { defaultRowHeight: 20, tabColor: { argb: spec.accent ? colors.accent : colors.dark } }
-    });
+    const sheet = workbook.addWorksheet(spec.name);
+    const { title, subtitle, columns } = spec;
+    sheet.views = [{ state: 'frozen', ySplit: 5, xSplit: spec.freeze || 0, showGridLines: false }];
+    sheet.properties.defaultRowHeight = 20;
+    sheet.properties.tabColor = { argb: spec.accent ? colors.accent : colors.dark };
     sheet.columns = columns.map((column) => ({ width: column[1] || 23 }));
     const endOfTitle = Math.min(columns.length, 6);
     sheet.mergeCells(1, 1, 1, endOfTitle);
@@ -166,7 +166,8 @@
       let lines = 1;
       columns.forEach((column, j) => {
         const cell = row.getCell(j + 1);
-        const isLink = cell.value && typeof cell.value === 'object' && cell.value.hyperlink;
+        const value = cell.value;
+        const isLink = value?.hyperlink;
         cell.font = { name: 'Calibri', size: 11, color: { argb: isLink ? colors.link : colors.ink }, underline: Boolean(isLink) };
         cell.alignment = { vertical: 'top', wrapText: true };
         cell.fill = tint(index % 2 === 0 ? colors.white : colors.light);
@@ -273,6 +274,8 @@
       let unknownStock = 0;
       let validIntent = 0;
       let highIntent = 0;
+      let measuredAwareness = 0;
+      let positiveAwareness = 0;
       rows.forEach(({ survey }) => {
         const stock = yesNo(survey.trw_stock);
         if (stock === 'Ya') stocked += 1;
@@ -281,12 +284,16 @@
         const intent = intentScore(survey.purchase_intent);
         if (intent !== null) validIntent += 1;
         if (intent >= 4) highIntent += 1;
+        const impression = survey.field_details?.trw_brand_impression;
+        if (['Positif', 'Netral', 'Negatif', 'Belum bisa menilai', 'Belum tahu TRW'].includes(impression)) measuredAwareness += 1;
+        if (impression === 'Positif') positiveAwareness += 1;
       });
       const validStock = stocked + noStock;
       return [city, segment, rows.length, stocked, noStock, unknownStock, rows.length - validStock - unknownStock,
         validStock, validStock ? stocked / validStock : null, validIntent, highIntent, validIntent ? highIntent / validIntent : null,
         ...leadingAnswers(rows, 'competitor_brand'), ...leadingAnswers(rows, 'barrier_switching'),
-        ...leadingAnswers(rows, 'preferred_sku'), ...leadingAnswers(rows, 'brand_awareness')];
+        ...leadingAnswers(rows, 'preferred_sku'), ...leadingAnswers(rows, 'brand_awareness'),
+        measuredAwareness, positiveAwareness, measuredAwareness ? positiveAwareness / measuredAwareness : null];
     }).sort((a, b) => (a[0] === 'Semua wilayah' ? -1 : b[0] === 'Semua wilayah' ? 1 : a[0].localeCompare(b[0], 'id') || a[1].localeCompare(b[1], 'id')));
   }
 
@@ -308,6 +315,8 @@
         posm: posm.get(key) || [], education: education.get(key) || [],
         front: evidenceCell(images, 'OUTLET_FRONT', 'Foto depan'),
         inside: evidenceCell(images, 'OUTLET_INSIDE', 'Foto dalam'),
+        surroundings: evidenceCell(images, 'OUTLET_SURROUNDINGS', 'Foto jalan/sekitar'),
+        businessCard: evidenceCell(images, 'OUTLET_BUSINESS_CARD', 'Foto kartu nama'),
         checkinPhoto: evidenceCell(images, 'CHECKIN', 'Buka foto Check In'),
         checkoutPhoto: evidenceCell(images, 'CHECKOUT', 'Buka foto Check Out'),
         before: evidenceCell(images, 'POSM_BEFORE', 'Foto POSM sebelum'),
@@ -338,7 +347,9 @@
       } else if (score >= 4 && qualifiedVisit.qualificationStatus === 'Qualified') {
         action = 'Verifikasi ketersediaan stok TRW.';
       }
-      outlets.push({ id, latest, qualifiedVisit, latestSurvey, count: records.length, stock, score, action });
+      const urgent = survey.field_details?.urgent;
+      if (urgent) action = 'Prioritaskan kebutuhan produk dan hubungi PIC.';
+      outlets.push({ id, latest, qualifiedVisit, latestSurvey, count: records.length, stock, score, action, urgent });
     });
     return { visits, surveys, outlets };
   }
@@ -507,6 +518,33 @@
         excelDate(row.latestSurvey.visit_date), outletMaps(row.latest.outlet)]), 'Belum ada outlet yang perlu sales follow-up atau verifikasi stok.');
   }
 
+  function submittedByDay(locationRows) {
+    const fm = locationRows.filter((row) => row.user_id && row.field_role === 'FM');
+    return Array.from(groupBy(fm,'user_id'), ([id, rows]) =>
+      Array.from(groupBy(rows,'visit_date'), ([date, visits]) => ({
+        id, fm: rows[0].fm_name || id, date,
+        submitted: new Set(visits.filter((visit) => visit.status === 'SUBMITTED' && visit.outlet_id)
+          .map((visit) => String(visit.outlet_id))).size
+      }))
+    ).flat().sort((a,b) => a.fm.localeCompare(b.fm,'id') || a.date.localeCompare(b.date));
+  }
+
+  function writeCompetitorRatings(workbook, surveys, period) {
+    const rows = surveys.flatMap((row) => (row.survey.field_details?.competitors || []).map((rating) => [
+      excelDate(row.visit_date),row.visit_id,row.survey.survey_id,row.outlet_id,row.outlet.outlet_name,
+      row.fm_name || row.user_id,rating.category,rating.brand,rating.quality,rating.variants,rating.aftersales
+    ]));
+    reportSheet(workbook, {
+      name:'11 Penilaian Kompetitor', title:'Kualitas, Varian, dan Aftersales Kompetitor',
+      subtitle:period + ' · Satu baris per merek per kategori pada setiap survei',
+      freeze:2,
+      columns:[['Tanggal kunjungan',22,dateFormat],['ID kunjungan',23],['ID survei',23],['ID outlet',20],
+        ['Nama outlet',32],['FM / petugas',28],['Kategori produk',23],['Merek kompetitor',25],
+        ['Kualitas',21],['Varian produk',22],['Aftersales',23]],
+      rows,empty:'Belum ada penilaian kompetitor per kategori pada periode ini.'
+    });
+  }
+
   async function build(data) {
     const ExcelJS = await loadExcel();
     const workbook = new ExcelJS.Workbook();
@@ -514,7 +552,9 @@
     workbook.title = 'TRW Field — Laporan Survei FM';
     const period = 'Periode ' + data.from + ' s.d. ' + data.to + ' (WIB, inklusif)';
     const { visits, surveys, outlets } = shapeReport(data);
-    const priorities = outlets.filter((row) => row.action);
+    const priorities = outlets.filter((row) => row.action).sort((a,b) => Number(Boolean(b.urgent)) - Number(Boolean(a.urgent)));
+    const potentialOutlets = outlets.filter((row) => row.latestSurvey?.survey.field_details);
+    const fmTarget = data.fm_submission_target || { daily:8, workDays:60, total:480 };
     const market = marketRows(surveys);
     const allMarket = market[0] || [];
     const qualifiedCount = outlets.filter((row) => row.qualifiedVisit.qualificationStatus === 'Qualified').length;
@@ -522,6 +562,7 @@
     const locationNote = data.gps_max_accuracy ? 'Sumber detail pada tab 03–07' : 'Data lokasi dan petugas memerlukan backend v1.6.17';
     const locationRows = visits.map((row) => ({ ...row, gps: attendanceComparison(row, maxAccuracy) }));
     const total = data.targets;
+    const submissions = submittedByDay(locationRows);
     const summary = reportSheet(workbook, {
       name: '01 Ringkasan Program', title: 'TRW Field · Laporan Survei FM',
       subtitle: period + ' · Tanggal kunjungan sebagai dasar filter',
@@ -534,8 +575,16 @@
         ['Kunjungan dengan audit POSM', visits.filter((row) => row.posm.length).length, null, 'Termasuk audit tanpa perubahan POSM.'],
         ['Kunjungan dengan edukasi', visits.filter((row) => row.education.some((entry) => yesNo(entry.education_done) === 'Ya')).length, null, 'Edukasi tercatat sebagai diberikan.'],
         ['Respons dengan stok TRW', allMarket[3] || 0, null, 'Dari ' + (allMarket[7] || 0) + ' jawaban Ya atau Tidak.'],
+        ['Positive Awareness TRW', allMarket[21] || 0, null, 'Dari ' + (allMarket[20] || 0) + ' respons dengan status kesan tercatat. Persentase tersedia di tab 03.'],
         ['Respons dengan minat 4–5', allMarket[10] || 0, null, 'Dari ' + (allMarket[9] || 0) + ' jawaban minat yang valid.'],
-        ['Outlet prioritas tindak lanjut', priorities.length, null, 'Qualified dengan minat beli 4–5 berdasarkan survei terakhir.']
+        ['Outlet prioritas tindak lanjut', priorities.length, null, 'Kunjungan Qualified dengan minat 4–5 serta outlet yang masuk Urgent Follow-Up.'],
+        ['Outlet submitted FM', submissions.reduce((sum,day) => sum + day.submitted,0), null, 'Outlet unik per FM per hari berstatus SUBMITTED. Toko tutup dihitung pada Kunjungan FM.'],
+        ['Target outlet submitted per FM per hari', null, fmTarget.daily, 'Target harian untuk setiap FM.'],
+        ['Target WD per FM', null, fmTarget.workDays, 'Hari kerja yang ditargetkan selama program.'],
+        ['Target outlet submitted per FM', null, fmTarget.total, 'Target harian dikali target WD.'],
+        ...['Very Potential','Potential','Consideration'].map((level) =>
+          [level, potentialOutlets.filter((row) => row.latestSurvey.survey.field_details.level === level).length, null, 'Outlet unik berdasarkan survei terakhir yang tersimpan.']),
+        ['Urgent Follow-Up', priorities.filter((row) => row.urgent).length, null, 'Jawaban Ya untuk urgent follow-up dengan detail tindak lanjut.']
       ], accent: true, filter: false
     });
     const noteRow = summary.lastRow.number + 2;
@@ -560,11 +609,16 @@
       columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 23], ['Area', 22], ['Alamat', 42], ...picColumns,
         ['Segmen', 22], ['Tipe outlet', 24], ['Kunjungan', 16, integer], ['Terakhir dikunjungi', 21, dateFormat],
         ['Kualifikasi', 22], ['Alasan kualifikasi', 38], ['Stok TRW', 18], ['Minat beli', 14, integer],
-        ['Tanggal survei terakhir', 24, dateFormat], ['Google Maps Outlet', 24]],
+        ['Tanggal survei terakhir', 24, dateFormat], ['Google Maps Outlet', 24],
+        ['Spending bulanan (Rp)', 24, currency], ['Klasifikasi spending',26], ['Skor potensi',17,integer],
+        ['Level potensi',27], ['Urgent Follow-Up',22], ['Kesan terhadap TRW',24]],
       rows: outlets.map(({ id, latest, qualifiedVisit, latestSurvey, count, stock, score }) => [
         id, latest.outlet.outlet_name, latest.outlet.city, latest.outlet.area, latest.outlet.address, ...picCells(latest.outlet),
         qualifiedVisit.segment, qualifiedVisit.qualification.outlet_type || latest.outlet.type, count, excelDate(latest.visit_date),
-        qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date), outletMaps(latest.outlet)
+        qualifiedVisit.qualificationStatus, qualifiedVisit.qualification.reason, stock, score, excelDate(latestSurvey?.visit_date), outletMaps(latest.outlet),
+        latestSurvey?.survey.field_details?.spending_monthly, latestSurvey?.survey.field_details?.spending_segment,
+        latestSurvey?.survey.field_details?.score, latestSurvey?.survey.field_details?.level,
+        latestSurvey?.survey.field_details?.urgent ? 'Ya' : null, latestSurvey?.survey.field_details?.trw_brand_impression
       ])
     });
 
@@ -577,7 +631,9 @@
         ['Minat 4–5', 14, integer], ['% minat 4–5', 16, percentage], ['Merek pembanding terbanyak', 36], ['Respons per merek teratas', 26, integer],
         ['Hambatan terbanyak', 34], ['Respons per hambatan teratas', 25, integer],
         ['Jawaban SKU terbanyak', 36], ['Respons per jawaban SKU', 23, integer],
-        ['Awareness terbanyak', 28], ['Respons per tingkat awareness', 26, integer]],
+        ['Awareness terbanyak', 28], ['Respons per tingkat awareness', 26, integer],
+        ['Respons dengan status kesan', 28, integer], ['Positive Awareness TRW', 26, integer],
+        ['% Positive Awareness TRW', 28, percentage]],
       rows: market
     });
 
@@ -585,7 +641,8 @@
       ['ID outlet', 20], ['Kota', 22], ['Area', 22], ['Tipe kunjungan', 20], ...picColumns, ['Sumber kontak PIC', 22]];
     const visitCells = (row) => [excelDate(row.visit_date), row.outlet.outlet_name, row.visit_id,
       row.outlet_id, row.outlet.city, row.outlet.area, row.visit_type, ...picCells(row), row.contact_source];
-    const evidenceColumns = [['Foto depan', 22], ['Foto dalam', 22], ['Foto POSM sebelum', 24], ['Foto POSM sesudah', 24]];
+    const evidenceColumns = [['Foto depan', 24], ['Foto dalam', 24], ['Foto POSM sebelum', 24], ['Foto POSM sesudah', 24]];
+    const extraEvidenceColumns = [['Foto jalan/sekitar', 25], ['Foto Kartu Nama', 25]];
     const evidenceCells = (row) => {
       const historicalClosedVisit = row.status === 'STORE_CLOSED' &&
         row.visit_date >= historicalEvidenceFrom && row.visit_date <= historicalEvidenceTo;
@@ -598,27 +655,36 @@
         row.before, row.after
       ];
     };
+    const surveysByVisit = groupBy(surveys, 'visit_id');
+    const posmChecklistByVisit = new Map(Array.from(surveysByVisit, ([id, rows]) => [
+      id, rows[0].survey.field_details?.posm_install_checklist
+    ]));
     const staffEvidenceColumns = [['FM / petugas', 28], ['Foto Check In', 24], ['Foto Check Out', 24]];
     const staffEvidenceCells = (row) => [row.fm_name || row.user_id, row.checkinPhoto, row.checkoutPhoto];
     reportSheet(workbook, {
       name: '04 Kunjungan dan Bukti', title: 'Kunjungan dan Bukti', subtitle: period + ' · Tautan foto mengikuti izin Drive',
       freeze: 3,
       columns: [...visitColumns, ['Status kunjungan', 20], ['Kualifikasi', 22], ['Tindakan POSM', 26],
-        ['Edukasi diberikan', 19], ...evidenceColumns, ['Google Maps Outlet', 24], ...staffEvidenceColumns],
+        ['Edukasi diberikan', 19], ...evidenceColumns, ['Google Maps Outlet', 24], ...staffEvidenceColumns,
+        ...extraEvidenceColumns, ['Kartu nama tersedia',24], ['Catatan kunjungan',50], ['Status checklist pemasangan POSM',30]],
       rows: visits.map((row) => [...visitCells(row), visitStatus(row), row.qualificationStatus, collect(row.posm, 'action'),
         collect(row.education, 'education_done', yesNo), ...evidenceCells(row), outletMaps(row.outlet),
-        ...staffEvidenceCells(row)])
+        ...staffEvidenceCells(row),row.surroundings,row.businessCard,row.business_card_available,row.notes,posmChecklistByVisit.get(String(row.visit_id))?.status])
     });
 
     reportSheet(workbook, {
-      name: '05 Prioritas Tindak Lanjut', title: 'Prioritas Tindak Lanjut', subtitle: period + ' · Outlet qualified dengan minat 4–5',
+      name: '05 Prioritas Tindak Lanjut', title: 'Prioritas Tindak Lanjut', subtitle: period + ' · Urgent Follow-Up diurutkan paling atas',
       freeze: 2,
       columns: [['ID outlet', 20], ['Nama outlet', 32], ['Kota', 22], ...picColumns, ['Kualifikasi', 22], ['Minat beli', 16, integer],
         ['Stok TRW', 19], ['SKU pilihan', 36], ['Tindak lanjut yang disarankan', 50], ['Penanggung jawab', 23],
-        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23], ['Google Maps Outlet', 24], ...staffEvidenceColumns],
-      rows: priorities.map(({ id, latest, qualifiedVisit, latestSurvey, stock, score, action }) => [
-        id, latest.outlet.outlet_name, latest.outlet.city, ...picCells(latest.outlet), qualifiedVisit.qualificationStatus, score, stock,
-        latestSurvey.survey.preferred_sku, action, null, null, null, outletMaps(latest.outlet), ...staffEvidenceCells(latestSurvey)
+        ['Tenggat', 18, dateFormat], ['Status tindak lanjut', 23], ['Google Maps Outlet', 24], ...staffEvidenceColumns,
+        ['Urgent Follow-Up',22],['Skor potensi',17,integer],['Level potensi',27],['Kebutuhan TRW',36],
+        ['Waktu pembelian',24],['Cara menghubungi PIC',24],['Estimasi jumlah',22],['Catatan urgent',48]],
+      rows: priorities.map(({ id, latest, qualifiedVisit, latestSurvey, stock, score, action, urgent }) => [
+        id, latest.outlet.outlet_name, latest.outlet.city, ...picCells(urgent ? latestSurvey : latest.outlet), qualifiedVisit.qualificationStatus, score, stock,
+        latestSurvey.survey.preferred_sku, action, null, null, null, outletMaps(latest.outlet), ...staffEvidenceCells(latestSurvey),
+        urgent ? 'Ya' : null,latestSurvey.survey.field_details?.score,latestSurvey.survey.field_details?.level,
+        urgent?.need,urgent?.timing,urgent?.channel,urgent?.quantity,urgent?.notes
       ]),
       empty: 'Belum ada outlet yang memenuhi kriteria prioritas pada periode ini.'
     });
@@ -632,16 +698,28 @@
         ['Volume pengambilan per merek', 42], ['Merek paling laku', 24], ['Porsi merek paling laku', 26],
         ['Kategori rem dibeli', 32], ['Stok TRW saat kualifikasi', 26]]],
       ['POSM', [['Jenis POSM', 22], ['Titik POSM', 23], ['Kondisi sebelum', 24], ['Tindakan POSM', 24],
-        ['Kondisi sesudah', 24], ['Persetujuan POSM', 23], ['Izin pemasangan POSM', 25]]],
+        ['Kondisi sesudah', 24], ['Persetujuan POSM', 23], ['Izin pemasangan POSM', 25],
+        ['Jenis POSM baru', 28], ['Jumlah POSM baru (unit)', 22, integer], ['Titik sesuai kesepakatan', 24],
+        ['Pemasangan rapi dan kokoh', 26], ['Logo atau pesan TRW terbaca', 26], ['Status checklist pemasangan POSM', 30]]],
       ['Edukasi', [['Edukasi diberikan', 23], ['Jenis edukasi', 24], ['Materi edukasi', 40], ['Promo dijelaskan', 22], ['Edukasi terverifikasi', 24]]],
       ['Market Insight', [['Merek kompetitor yang digunakan', 38], ['Volume sekarang', 30], ['Stok TRW', 19],
         ['Harga TRW (Rp)', 22, currency], ['Merek pembanding utama', 28], ['Harga kompetitor (Rp)', 24, currency],
         ['Harga netto & program kompetitor', 44], ['Kategori kompetitor', 35], ['Program TRW', 36], ['Sumber pembelian TRW', 26],
         ['Minat beli 1–5', 18, integer], ['Hambatan berpindah', 36], ['Alasan hambatan', 40],
-        ['Frekuensi restock', 23], ['SKU pilihan', 33], ['Awareness TRW', 22], ['Persepsi kualitas', 24], ['Persepsi harga', 24],
+        ['Frekuensi restock', 23], ['SKU pilihan', 33], ['Awareness TRW', 22], ['Kesan terhadap TRW', 24], ['Persepsi kualitas', 24], ['Persepsi harga', 24],
         ['Kebutuhan belum terpenuhi', 52], ['Insight & rekomendasi', 54]]],
       ['Bukti', evidenceColumns], ['Lokasi', [['Google Maps Outlet', 24]]],
-      ['Petugas & Bukti Tambahan', [...staffEvidenceColumns]]
+      ['Petugas & Bukti Tambahan', staffEvidenceColumns],
+      ['Bukti dan catatan', [...extraEvidenceColumns, ['Kartu nama tersedia',24], ['Catatan kunjungan',50], ['Catatan kualifikasi FM',44],
+        ['Catatan POSM',42], ['Jawaban persetujuan POSM',28], ['PIC edukasi',25], ['Catatan edukasi',42]]],
+      ['Spending dan potensi outlet', [['Estimasi turnover / B2B Sales',28], ['Spending bulanan (Rp)',24,currency],
+        ['Klasifikasi spending',26], ['Alamat saat kunjungan',45], ['Kriteria spending',20], ['Kriteria kompetitor',20],
+        ['Kriteria minat TRW',20], ['Kriteria lokasi dan kontak',24], ['Skor potensi',18,integer], ['Level potensi',28]]],
+      ['Penilaian produk dan stok bengkel', [['Status merek kompetitor',26], ['Penilaian kompetitor per kategori (lihat tab 11)',58],
+        ['Varian TRW',21], ['Aftersales TRW',23], ['Bengkel memiliki stok sendiri',26], ['Sumber pembelian bengkel tanpa stok',42]]],
+      ['Urgent Follow-Up', [['Urgent Follow-Up',22], ['Kebutuhan TRW',36], ['Waktu pembelian',24],
+        ['Cara menghubungi PIC',24], ['Estimasi jumlah',22], ['Catatan urgent',48]]],
+      ['Kelengkapan jawaban', [['Angka belum diketahui',52]]]
     ];
     const surveyedVisitIds = new Set(surveys.map((row) => String(row.visit_id)));
     const detailRows = [...surveys, ...visits.filter((row) => !surveyedVisitIds.has(String(row.visit_id)))]
@@ -652,6 +730,11 @@
       rows: detailRows.map((row) => {
         const q = row.qualification;
         const s = row.survey || {};
+        const d = s.field_details;
+        const urgent = d?.urgent;
+        const posmChecklist = d?.posm_install_checklist;
+        const ratings = d?.competitors?.map((r) => r.category + ' · ' + r.brand + ' | ' +
+          [r.quality || '—',r.variants || '—',r.aftersales || '—'].join(' / ')).join('\n');
         return [...visitCells(row), s.survey_id, visitStatus(row), row.segment, q.outlet_type || row.outlet.type,
           row.qualificationStatus, q.reason, yesNo(q.evidence_ok), numeric(q.active_bays), yesNo(q.brake_steering_stock_confirmed),
           numeric(q.brand_count), numeric(q.sku_count), q.purchase_history_signal, yesNo(q.owner_engagement),
@@ -659,14 +742,24 @@
           q.fastest_moving_brand, q.fastest_moving_pct, q.brake_categories, yesNo(q.trw_in_stock),
           collect(row.posm, 'posm_type'), collect(row.posm, 'posm_location_type'), collect(row.posm, 'condition_before'),
           collect(row.posm, 'action'), collect(row.posm, 'condition_after'), collect(row.posm, 'owner_approval', yesNo),
-          collect(row.posm, 'posm_allowed', yesNo), collect(row.education, 'education_done', yesNo),
+          collect(row.posm, 'posm_allowed', yesNo),
+          posmChecklist?.material, posmChecklist?.quantity, posmChecklist?.position, posmChecklist?.secure, posmChecklist?.visible, posmChecklist?.status,
+          collect(row.education, 'education_done', yesNo),
           collect(row.education, 'education_type'), collect(row.education, 'product_knowledge'),
           collect(row.education, 'promotion_explained', yesNo), collect(row.education, 'verified', yesNo),
           s.current_brand, s.current_volume, yesNo(s.trw_stock), numeric(s.trw_price), s.competitor_brand,
           numeric(s.competitor_price), s.competitor_net_program, s.competitor_categories, s.trw_campaign_program,
           s.trw_purchase_source, intentScore(s.purchase_intent), s.barrier_switching, s.barrier_reason,
-          s.restock_frequency, s.preferred_sku, s.brand_awareness, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
-          ...evidenceCells(row), outletMaps(row.outlet), ...staffEvidenceCells(row)];
+          s.restock_frequency, s.preferred_sku, s.brand_awareness, d?.trw_brand_impression, s.quality_perception, s.price_perception, s.unmet_demand, s.insight,
+          ...evidenceCells(row), outletMaps(row.outlet), ...staffEvidenceCells(row),
+          row.surroundings,row.businessCard,row.business_card_available,row.notes,d?.qualification_notes,collect(row.posm,'notes'),d?.posm_owner_response,
+          collect(row.education,'owner_name'),collect(row.education,'notes'),
+          d?.turnover,d?.spending_monthly,d?.spending_segment,d?.verified_address,
+          ...['spending','competitor','intent','location'].map((key) => d?.criteria ? (d.criteria[key] ? 'Ya' : 'Tidak') : null),
+          d?.score,d?.level,d?.competitor_presence,ratings,d?.trw_variants,d?.trw_aftersales,d?.outlet_stock,d?.workshop_purchase_source,
+          d ? (urgent ? 'Ya' : 'Tidak') : null,urgent?.need,urgent?.timing,urgent?.channel,urgent?.quantity,urgent?.notes,
+          d?.unknown_numbers?.map((key) => ({spending_monthly:'Spending bulanan',brand_count:'Jumlah merek',
+            active_bays:'Jumlah active bay',trw_price:'Harga TRW',competitor_price:'Harga kompetitor'})[key] || key).join(', ')];
       }),
       empty: 'Tidak ada kunjungan FM pada periode ini.'
     });
@@ -716,8 +809,23 @@
     heading.alignment = { vertical: 'middle', indent: 1 };
     insights.getRow(performanceTitle).height = 24;
     reportTable(insights, { columns: performanceColumns, rows: fieldPerformance(locationRows, surveys) }, performanceTitle + 1);
+    appendReportTable(insights, 'Target program per FM · Outlet submitted unik per hari', [
+      ['FM / petugas',29], ['ID petugas',23], ['Hari dengan kunjungan tercatat',28,integer],
+      ['Target WD',18,integer], ['Target per hari',20,integer], ['Hari mencapai target',24,integer],
+      ['Outlet submitted',22,integer], ['Target program per FM',23,integer], ['Pencapaian program',24,percentage]
+    ], Array.from(groupBy(submissions,'id'), ([id, days]) => {
+      const count = days.reduce((sum, day) => sum + day.submitted, 0);
+      return [days[0].fm,id,days.length,fmTarget.workDays,fmTarget.daily,
+        days.filter((day) => day.submitted >= fmTarget.daily).length,count,fmTarget.total,count/fmTarget.total];
+    }), 'Belum ada kunjungan FM pada periode ini.');
+    appendReportTable(insights, 'Realisasi harian per FM · Outlet submitted', [
+      ['FM / petugas',29], ['ID petugas',23], ['Tanggal (WIB)',22,dateFormat],
+      ['Outlet submitted',22,integer], ['Target harian',21,integer], ['Pencapaian harian',23,percentage]
+    ], submissions.map((day) => [day.fm,day.id,excelDate(day.date),day.submitted,fmTarget.daily,day.submitted/fmTarget.daily]),
+    'Belum ada kunjungan FM pada periode ini.');
     writeRouteSheet(workbook, data, visits, period);
     writeOpportunitySheet(workbook, outlets, period);
+    writeCompetitorRatings(workbook, surveys, period);
     return new Blob([await workbook.xlsx.writeBuffer()], { type: fileType });
   }
 
